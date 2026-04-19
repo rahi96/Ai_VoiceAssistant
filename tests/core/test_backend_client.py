@@ -107,6 +107,46 @@ AGENTS_PAYLOAD = [
 ]
 
 
+class _FakeRoutingStore:
+    def __init__(self) -> None:
+        self.assignments: dict[str, dict[str, str]] = {}
+        self.phone_index: dict[str, str] = {}
+
+    def bind_phone_number(self, *, agent_id: str, phone_number: str, phone_number_sid: str = "", friendly_name: str = ""):
+        payload = {
+            "agent_id": agent_id,
+            "phone_number": phone_number,
+            "phone_number_sid": phone_number_sid,
+            "friendly_name": friendly_name,
+        }
+        self.assignments[agent_id] = payload
+        self.phone_index[phone_number] = agent_id
+        return payload
+
+    def set_call_forwarding(self, *, agent_id: str, forwarding_number: str):
+        self.assignments.setdefault(agent_id, {"agent_id": agent_id})
+        self.assignments[agent_id]["forwarding_number"] = forwarding_number
+        return {"agent_id": agent_id, "forwarding_number": forwarding_number}
+
+    def get_phone_assignment(self, agent_id: str):
+        return self.assignments.get(agent_id)
+
+    def release_phone_number(self, *, agent_id: str | None = None, phone_number: str | None = None, phone_number_sid: str | None = None):
+        if agent_id:
+            assignment = self.assignments.pop(agent_id, None)
+            if assignment and assignment.get("phone_number"):
+                self.phone_index.pop(assignment["phone_number"], None)
+            return assignment
+        if phone_number:
+            owner = self.phone_index.pop(phone_number, None)
+            if owner:
+                return self.assignments.pop(owner, None)
+        return None
+
+    def resolve_agent_id_for_inbound(self, phone_number: str):
+        return self.phone_index.get(phone_number)
+
+
 def _make_client() -> BackendClient:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -238,6 +278,27 @@ def test_runtime_forwarding_overrides_agent_config():
 
     assert config.fallback_phone == "+97317000088"
     asyncio.run(backend.client.aclose())
+
+
+def test_mongo_like_routing_store_persists_assignment_across_client_instances():
+    store = _FakeRoutingStore()
+    backend_a = _make_client()
+    backend_a.routing_store = store
+    backend_a.bind_phone_number(agent_id="1", phone_number="+15145550109", phone_number_sid="PN999")
+
+    backend_b = _make_client()
+    backend_b.routing_store = store
+
+    resolved = asyncio.run(backend_b.resolve_agent_id_for_inbound("+15145550109"))
+    assignment = backend_b.get_phone_assignment("1")
+
+    assert resolved == "1"
+    assert assignment is not None
+    assert assignment["phone_number"] == "+15145550109"
+    assert assignment["phone_number_sid"] == "PN999"
+
+    asyncio.run(backend_a.client.aclose())
+    asyncio.run(backend_b.client.aclose())
 
 
 def test_build_business_query_answer_focuses_on_specific_service():

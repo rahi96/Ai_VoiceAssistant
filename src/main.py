@@ -48,6 +48,32 @@ def _create_session_manager(settings_obj):
     return None, CallSessionManager()
 
 
+def _create_routing_store(settings_obj):
+    if not settings_obj.mongodb_url:
+        logger.info("Using in-memory phone routing store")
+        return None
+
+    try:
+        from src.core.services.mongo_routing_store import MongoRoutingStore
+
+        routing_store = MongoRoutingStore(
+            mongo_url=settings_obj.mongodb_url,
+            database_name=settings_obj.mongodb_database,
+            collection_name=settings_obj.mongodb_routing_collection,
+        )
+        if routing_store.ping():
+            logger.info(
+                "Using MongoDB phone routing store",
+                database=settings_obj.mongodb_database,
+                collection=settings_obj.mongodb_routing_collection,
+            )
+            return routing_store
+        logger.warning("MongoDB phone routing store ping failed; falling back to in-memory")
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to initialize MongoDB phone routing store; falling back to in-memory")
+    return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     http_client = AsyncClient(timeout=settings.request_timeout)
@@ -58,6 +84,8 @@ async def lifespan(app: FastAPI):
     redis_client, session_manager = _create_session_manager(settings)
     app.state.session_manager = session_manager
     app.state.redis_client = redis_client
+    routing_store = _create_routing_store(settings)
+    app.state.routing_store = routing_store
 
     # Initialize ConversationEngine singleton during startup
     from src.core.services.backend_client import BackendClient
@@ -70,6 +98,7 @@ async def lifespan(app: FastAPI):
         base_url=str(settings.backend_base_url),
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
+        routing_store=routing_store,
     )
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(
@@ -94,6 +123,9 @@ async def lifespan(app: FastAPI):
         if redis_client:
             await redis_client.aclose()
             logger.info("Redis connection closed")
+        if routing_store:
+            routing_store.close()
+            logger.info("MongoDB routing store closed")
         await http_client.aclose()
         logger.info("HTTP client closed")
 
@@ -154,6 +186,13 @@ async def health():
             checks["backend"] = "unreachable"
     else:
         checks["backend"] = "not_configured"
+
+    # Mongo routing health
+    routing_store = getattr(app.state, "routing_store", None)
+    if routing_store:
+        checks["phone_routing"] = "healthy" if routing_store.ping() else "degraded"
+    else:
+        checks["phone_routing"] = "not_configured"
 
     overall = "healthy" if all(v in ("healthy", "not_configured") for v in checks.values()) else "degraded"
     return {"status": overall, "checks": checks}

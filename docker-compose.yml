@@ -1,9 +1,22 @@
-﻿services:
-  # AI Service
+services:
   ai:
     build: .
     container_name: ahmed-ai
     env_file: .env
     ports:
       - "8000:8000"
+    depends_on:
+      - mongodb
     restart: always
+
+  mongodb:
+    image: mongo:7
+    container_name: ahmed-mongodb
+    restart: always
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb-data:/data/db
+
+volumes:
+  mongodb-data:

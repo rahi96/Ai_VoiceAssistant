@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import json
-import os
 import re
 import time
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,11 +26,19 @@ class BackendClient:
     _runtime_agent_numbers: dict[str, dict[str, str]] = {}
     _runtime_forwarding_numbers: dict[str, str] = {}
 
-    def __init__(self, client: AsyncClient, base_url: str, api_key: str, local_test_mode: bool = False):
+    def __init__(
+        self,
+        client: AsyncClient,
+        base_url: str,
+        api_key: str,
+        local_test_mode: bool = False,
+        routing_store: Any | None = None,
+    ):
         self.client = client
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.local_test_mode = local_test_mode
+        self.routing_store = routing_store
 
         self.failure_count = 0
         self.circuit_open_until: float | None = None
@@ -98,22 +103,6 @@ class BackendClient:
     def _agent_route_url(self, path: str) -> str:
         return f"{self._api_root_url()}{path}"
 
-    def _dummy_db_path(self) -> Path:
-        configured = os.getenv("DUMMY_DB_PATH", "").strip()
-        if configured:
-            return Path(configured).expanduser().resolve()
-        project_root = Path(__file__).resolve().parents[3]
-        return project_root / "tests" / "dummy_business_db.json"
-
-    def _persist_dummy_db(self) -> None:
-        if not self._dummy_db_cache:
-            return
-        try:
-            db_path = self._dummy_db_path()
-            db_path.write_text(json.dumps(self._dummy_db_cache, indent=2), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            logger.warning("Failed to persist dummy business database")
-
     def _apply_runtime_overrides(self, agent: AgentConfig) -> AgentConfig:
         forwarding_number = self._runtime_forwarding_numbers.get(agent.agent_id)
         if forwarding_number:
@@ -136,39 +125,63 @@ class BackendClient:
         friendly_name: str = "",
     ) -> dict[str, str]:
         agent_key = str(agent_id)
+        previous_assignment = self._runtime_agent_numbers.get(agent_key)
+        if previous_assignment and previous_assignment.get("phone_number") and previous_assignment.get("phone_number") != phone_number:
+            self._runtime_phone_routing.pop(previous_assignment["phone_number"], None)
         self._runtime_phone_routing[phone_number] = agent_key
         self._runtime_agent_numbers[agent_key] = {
             "phone_number": phone_number,
             "phone_number_sid": phone_number_sid,
             "friendly_name": friendly_name,
         }
-
-        db = self._load_dummy_db()
-        if isinstance(db, dict):
-            routing = db.setdefault("phone_routing", {})
-            if isinstance(routing, dict):
-                routing[phone_number] = agent_key
-            self._persist_dummy_db()
+        if self.routing_store:
+            try:
+                stored = self.routing_store.bind_phone_number(
+                    agent_id=agent_key,
+                    phone_number=phone_number,
+                    phone_number_sid=phone_number_sid,
+                    friendly_name=friendly_name,
+                )
+                self._runtime_agent_numbers[agent_key] = {
+                    "phone_number": stored.get("phone_number", phone_number),
+                    "phone_number_sid": stored.get("phone_number_sid", phone_number_sid),
+                    "friendly_name": stored.get("friendly_name", friendly_name),
+                }
+                self._runtime_phone_routing[self._runtime_agent_numbers[agent_key]["phone_number"]] = agent_key
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to persist phone binding to MongoDB; using in-memory routing")
 
         return self._runtime_agent_numbers[agent_key]
 
     def set_call_forwarding(self, *, agent_id: str, forwarding_number: str) -> dict[str, str]:
         agent_key = str(agent_id)
         self._runtime_forwarding_numbers[agent_key] = forwarding_number
-
-        db = self._load_dummy_db()
-        if isinstance(db, dict):
-            agents = db.setdefault("agents", {})
-            if isinstance(agents, dict):
-                raw = agents.get(agent_key)
-                if isinstance(raw, dict):
-                    raw["fallback_phone"] = forwarding_number
-            self._persist_dummy_db()
+        if self.routing_store:
+            try:
+                self.routing_store.set_call_forwarding(agent_id=agent_key, forwarding_number=forwarding_number)
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to persist forwarding number to MongoDB; using in-memory routing")
 
         return {"agent_id": agent_key, "forwarding_number": forwarding_number}
 
     def get_phone_assignment(self, agent_id: str) -> dict[str, str] | None:
         assignment = self._runtime_agent_numbers.get(str(agent_id))
+        if not assignment and self.routing_store:
+            try:
+                assignment = self.routing_store.get_phone_assignment(str(agent_id))
+                if assignment:
+                    self._runtime_agent_numbers[str(agent_id)] = {
+                        "phone_number": assignment.get("phone_number", ""),
+                        "phone_number_sid": assignment.get("phone_number_sid", ""),
+                        "friendly_name": assignment.get("friendly_name", ""),
+                    }
+                    phone_number = assignment.get("phone_number")
+                    if phone_number:
+                        self._runtime_phone_routing[phone_number] = str(agent_id)
+                    if assignment.get("forwarding_number"):
+                        self._runtime_forwarding_numbers[str(agent_id)] = assignment["forwarding_number"]
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to load phone assignment from MongoDB; using in-memory routing")
         if not assignment:
             return None
         payload = dict(assignment)
@@ -204,8 +217,21 @@ class BackendClient:
         phone_number_sid: str | None = None,
     ) -> dict[str, str] | None:
         target_agent_id = str(agent_id) if agent_id else None
-        assignment: dict[str, str] | None = None
+        released_from_store: dict[str, str] | None = None
 
+        if self.routing_store:
+            try:
+                released_from_store = self.routing_store.release_phone_number(
+                    agent_id=target_agent_id,
+                    phone_number=phone_number,
+                    phone_number_sid=phone_number_sid,
+                )
+                if released_from_store:
+                    target_agent_id = released_from_store.get("agent_id", target_agent_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("Failed to release phone assignment from MongoDB; using in-memory routing")
+
+        assignment: dict[str, str] | None = None
         if target_agent_id:
             assignment = self._runtime_agent_numbers.pop(target_agent_id, None)
         else:
@@ -218,19 +244,14 @@ class BackendClient:
                     assignment = self._runtime_agent_numbers.pop(current_agent_id, None)
                     break
 
+        assignment = assignment or released_from_store
+
         if not assignment or not target_agent_id:
             return None
 
         assigned_number = assignment.get("phone_number")
         if assigned_number:
             self._runtime_phone_routing.pop(assigned_number, None)
-
-        db = self._load_dummy_db()
-        if isinstance(db, dict):
-            routing = db.get("phone_routing", {})
-            if isinstance(routing, dict) and assigned_number:
-                routing.pop(assigned_number, None)
-            self._persist_dummy_db()
 
         payload = dict(assignment)
         forwarding_number = self._runtime_forwarding_numbers.get(target_agent_id)
@@ -359,42 +380,8 @@ class BackendClient:
         if self._dummy_db_cache is not None:
             return self._dummy_db_cache
 
-        db_path = self._dummy_db_path()
-        if db_path.exists():
-            try:
-                self._dummy_db_cache = json.loads(db_path.read_text(encoding="utf-8-sig"))
-                logger.info("Loaded dummy business database", path=str(db_path))
-                return self._dummy_db_cache
-            except Exception:  # noqa: BLE001
-                logger.exception("Failed to parse dummy DB; using built-in defaults")
-
         self._dummy_db_cache = self._default_dummy_db()
         return self._dummy_db_cache
-
-    def _persist_dummy_db(self) -> None:
-        if self._dummy_db_cache is None:
-            return
-        path = self._dummy_db_path()
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(self._dummy_db_cache, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("Failed to persist dummy DB updates", path=str(path))
-
-    def _persist_booking_to_dummy_db(self, payload: dict[str, Any]) -> None:
-        db = self._load_dummy_db()
-        bookings = db.setdefault("bookings", {})
-        booking_ref = str(payload.get("booking_ref", "")).upper()
-        if booking_ref:
-            bookings[booking_ref] = payload
-        short_booking_id = str(payload.get("short_booking_id", "")).strip()
-        if short_booking_id:
-            bookings[short_booking_id] = payload
-        self._dummy_db_cache = db
-        self._persist_dummy_db()
 
     @retry(
         reraise=True,
@@ -1208,6 +1195,23 @@ class BackendClient:
         if runtime_match:
             return runtime_match
 
+        if self.routing_store:
+            try:
+                stored_match = self.routing_store.resolve_agent_id_for_inbound(to_number)
+                if stored_match:
+                    assignment = self.routing_store.get_phone_assignment(stored_match) or {}
+                    self._runtime_phone_routing[to_number] = stored_match
+                    self._runtime_agent_numbers[stored_match] = {
+                        "phone_number": assignment.get("phone_number", to_number),
+                        "phone_number_sid": assignment.get("phone_number_sid", ""),
+                        "friendly_name": assignment.get("friendly_name", ""),
+                    }
+                    if assignment.get("forwarding_number"):
+                        self._runtime_forwarding_numbers[stored_match] = assignment["forwarding_number"]
+                    return stored_match
+            except Exception:  # noqa: BLE001
+                logger.warning("MongoDB phone routing lookup failed; falling back to in-memory/default resolution")
+
         if self._local_fallback_enabled():
             db = self._load_dummy_db()
             routing = db.get("phone_routing", {}) if isinstance(db, dict) else {}
@@ -1459,7 +1463,6 @@ class BackendClient:
         self._runtime_bookings[booking_ref] = payload
         if short_booking_id:
             self._runtime_bookings[short_booking_id] = payload
-        self._persist_booking_to_dummy_db(payload)
         return payload
 
     async def track_booking(self, booking_id: str, agent_id: str | None = None) -> dict[str, Any]:

@@ -27,13 +27,16 @@ def get_http_client(request: Request) -> AsyncClient:
 
 
 def get_backend_client(
-    settings: Settings = Depends(get_settings_dep), client: AsyncClient = Depends(get_http_client)
+    request: Request,
+    settings: Settings = Depends(get_settings_dep),
+    client: AsyncClient = Depends(get_http_client),
 ) -> BackendClient:
     return BackendClient(
         client=client,
         base_url=str(settings.backend_base_url),
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
+        routing_store=getattr(request.app.state, "routing_store", None),
     )
 
 
@@ -90,6 +93,7 @@ def get_conversation_engine(request: Request) -> ConversationEngine:
         base_url=str(settings.backend_base_url),
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
+        routing_store=getattr(request.app.state, "routing_store", None),
     )
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(

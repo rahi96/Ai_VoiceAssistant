@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     # Redis for session persistence (falls back to in-memory when None)
     redis_url: str | None = Field(default=None, alias="REDIS_URL")
 
+    # MongoDB for persistent phone-number routing (falls back to in-memory when None)
+    mongodb_url: str | None = Field(default=None, alias="MONGODB_URL")
+    mongodb_database: str = Field(default="ai_voice_service", alias="MONGODB_DATABASE")
+    mongodb_routing_collection: str = Field(default="phone_routing", alias="MONGODB_ROUTING_COLLECTION")
+
     # CORS origins for frontend integration
     cors_origins: str = Field(default="*", alias="CORS_ORIGINS", description="Comma-separated allowed origins")
 

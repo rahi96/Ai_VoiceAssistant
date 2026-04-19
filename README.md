@@ -12,6 +12,7 @@ Twilio Voice (TwiML webhooks)
   ▼
 FastAPI + ConversationEngine
   │   ├─ SessionManager (in-memory TTL; swap to Redis later)
+  │   ├─ MongoDB phone routing (optional persistent number -> agent mapping)
   │   ├─ BackendClient  (agent config + booking)
   │   ├─ OpenAI/Anthropic (LLM replies)
   │   ├─ ElevenLabs (TTS data URLs)
@@ -40,6 +41,10 @@ For Docker:
 ```bash
 docker build -t ai-voice-service .
 docker run -p 8000:8000 --env-file .env ai-voice-service
+```
+For Docker Compose with MongoDB phone routing:
+```bash
+docker compose up -d --build
 ```
 
 ## Local webhook testing with ngrok
@@ -103,6 +108,7 @@ curl -X POST http://localhost:8000/api/v1/telephony/webhook/inbound \
 - VONAGE_API_KEY / VONAGE_API_SECRET / VONAGE_APPLICATION_ID / VONAGE_PRIVATE_KEY (optional legacy)
 - REQUEST_TIMEOUT, LOG_LEVEL, ENVIRONMENT
 - REDIS_URL (optional future for session store)
+- MONGODB_URL / MONGODB_DATABASE / MONGODB_ROUTING_COLLECTION (optional persistent phone routing)
 
 ## Testing
 ```bash
