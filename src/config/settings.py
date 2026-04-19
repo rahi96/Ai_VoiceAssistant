@@ -9,6 +9,8 @@ class Settings(BaseSettings):
 
     backend_base_url: AnyHttpUrl = Field(default="http://localhost:9000", alias="BACKEND_BASE_URL")
     backend_api_key: str = Field(default="dev-backend-key", alias="BACKEND_API_KEY")
+    ai_service_jwt_secret: str | None = Field(default=None, alias="AI_SERVICE_JWT_SECRET")
+    ai_service_issuer: str | None = Field(default=None, alias="AI_SERVICE_ISSUER")
 
     openai_api_key: str = Field(default="dev-openai-key", alias="OPENAI_API_KEY")
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
@@ -34,6 +36,11 @@ class Settings(BaseSettings):
     context_refresh_ttl_seconds: int = Field(default=60, alias="CONTEXT_REFRESH_TTL_SECONDS")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     local_test_mode: bool = Field(default=False, alias="LOCAL_TEST_MODE")
+    dashboard_revenue_this_month: float = Field(default=0.0, alias="DASHBOARD_REVENUE_THIS_MONTH")
+    twilio_cost_per_minute: float = Field(default=0.013, alias="TWILIO_COST_PER_MINUTE")
+    openai_input_cost_per_1m_tokens: float = Field(default=5.0, alias="OPENAI_INPUT_COST_PER_1M_TOKENS")
+    openai_output_cost_per_1m_tokens: float = Field(default=15.0, alias="OPENAI_OUTPUT_COST_PER_1M_TOKENS")
+    elevenlabs_cost_per_1k_chars: float = Field(default=0.30, alias="ELEVENLABS_COST_PER_1K_CHARS")
 
     # Redis for session persistence (falls back to in-memory when None)
     redis_url: str | None = Field(default=None, alias="REDIS_URL")

@@ -37,6 +37,8 @@ def get_backend_client(
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
         routing_store=getattr(request.app.state, "routing_store", None),
+        ai_service_jwt_secret=settings.ai_service_jwt_secret,
+        ai_service_issuer=settings.ai_service_issuer,
     )
 
 
@@ -94,6 +96,8 @@ def get_conversation_engine(request: Request) -> ConversationEngine:
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
         routing_store=getattr(request.app.state, "routing_store", None),
+        ai_service_jwt_secret=settings.ai_service_jwt_secret,
+        ai_service_issuer=settings.ai_service_issuer,
     )
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(

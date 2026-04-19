@@ -99,6 +99,8 @@ async def lifespan(app: FastAPI):
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
         routing_store=routing_store,
+        ai_service_jwt_secret=settings.ai_service_jwt_secret,
+        ai_service_issuer=settings.ai_service_issuer,
     )
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(
@@ -115,6 +117,7 @@ async def lifespan(app: FastAPI):
         context_refresh_ttl_seconds=settings.context_refresh_ttl_seconds,
     )
     app.state.conversation_engine = engine
+    app.state.call_store = engine.call_store
     logger.info("ConversationEngine initialized")
 
     try:

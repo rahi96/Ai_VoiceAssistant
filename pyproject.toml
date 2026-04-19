@@ -22,6 +22,7 @@ python-dotenv = "^1.0.1"
 python-multipart = "^0.0.9"
 twilio = "^9.0.0"
 pymongo = "^4.13.0"
+PyJWT = "^2.10.1"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.0.2"

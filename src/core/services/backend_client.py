@@ -5,6 +5,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+import jwt
 from httpx import AsyncClient, HTTPError, HTTPStatusError, TimeoutException
 from loguru import logger
 from tenacity import before_sleep_log, retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -33,12 +34,16 @@ class BackendClient:
         api_key: str,
         local_test_mode: bool = False,
         routing_store: Any | None = None,
+        ai_service_jwt_secret: str | None = None,
+        ai_service_issuer: str | None = None,
     ):
         self.client = client
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.local_test_mode = local_test_mode
         self.routing_store = routing_store
+        self.ai_service_jwt_secret = (ai_service_jwt_secret or "").strip()
+        self.ai_service_issuer = (ai_service_issuer or "").strip()
 
         self.failure_count = 0
         self.circuit_open_until: float | None = None
@@ -90,6 +95,22 @@ class BackendClient:
         if "/api/business/businesses" in self.base_url.lower():
             return self.base_url if self.base_url.endswith("/") else f"{self.base_url}/"
         return self._agent_route_url("/api/business/businesses/")
+
+    def _ai_business_catalog_url(self) -> str:
+        return self._agent_route_url("/api/business/businesses/ai-business/")
+
+    def _use_ai_business_route(self) -> bool:
+        return bool(self.ai_service_jwt_secret and self.ai_service_issuer)
+
+    def _service_jwt_headers(self) -> dict[str, str]:
+        now = int(time.time())
+        payload = {
+            "iss": self.ai_service_issuer,
+            "iat": now,
+            "exp": now + 60,
+        }
+        token = jwt.encode(payload, self.ai_service_jwt_secret, algorithm="HS256")
+        return {"Authorization": f"Bearer {token}"}
 
     def _api_root_url(self) -> str:
         parsed = urlsplit(self.base_url)
@@ -390,10 +411,10 @@ class BackendClient:
         stop=stop_after_attempt(3),
         before_sleep=before_sleep_log(logger, "WARNING"),
     )
-    async def _get(self, url: str) -> Any:
+    async def _get(self, url: str, *, headers: dict[str, str] | None = None, params: dict[str, Any] | None = None) -> Any:
         self._ensure_circuit()
         try:
-            response = await self.client.get(url, headers=self._headers, follow_redirects=True)
+            response = await self.client.get(url, headers=headers or self._headers, params=params, follow_redirects=True)
             response.raise_for_status()
             self._record_success()
             return response.json()
@@ -696,7 +717,15 @@ class BackendClient:
         return payload[0]
 
     async def _fetch_business_catalog_record(self, agent_id: str | None = None) -> dict[str, Any]:
-        payload = await self._get(self._business_catalog_url())
+        if self._use_ai_business_route():
+            params = {"agent_id": str(agent_id)} if agent_id else None
+            payload = await self._get(
+                self._ai_business_catalog_url(),
+                headers=self._service_jwt_headers(),
+                params=params,
+            )
+        else:
+            payload = await self._get(self._business_catalog_url())
         return self._select_business_payload(payload, agent_id)
 
     @staticmethod

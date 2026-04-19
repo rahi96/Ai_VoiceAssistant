@@ -197,6 +197,35 @@ def _make_root_client() -> BackendClient:
     )
 
 
+def _make_ai_business_client() -> BackendClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/businesses/ai-business/?agent_id=1":
+            auth = request.headers.get("Authorization", "")
+            assert auth.startswith("Bearer ")
+            return httpx.Response(200, json=BUSINESS_PAYLOAD[0])
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    return BackendClient(
+        client=client,
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+
+
 def test_fetch_agent_config_from_business_catalog():
     backend = _make_client()
     config = asyncio.run(backend.fetch_agent_config("1"))
@@ -228,6 +257,18 @@ def test_fetch_agent_config_from_api_root_base_url():
     assert config.supported_languages == ["en", "es"]
     assert config.language_voice_map["es"] == "voice-es-selected"
     assert config.selected_voice_id == 14
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_uses_ai_business_route_with_service_jwt():
+    backend = _make_ai_business_client()
+    config = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert config.agent_id == "1"
+    assert config.business_name == "Urban Glow Salon"
+    assert config.selected_voice_id == 14
+    assert config.selected_language_id == 14
 
     asyncio.run(backend.client.aclose())
 

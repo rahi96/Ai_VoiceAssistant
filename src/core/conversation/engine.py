@@ -18,6 +18,7 @@ import json
 import re
 import time
 import uuid
+from collections import deque
 from typing import Any, Protocol
 
 from loguru import logger
@@ -135,6 +136,9 @@ class ConversationEngine:
         self.environment = environment
         self.sessions = session_manager or CallSessionManager()
         self.context_refresh_ttl_seconds = max(1, context_refresh_ttl_seconds)
+        self._recent_turn_latencies_ms: deque[tuple[float, float]] = deque(maxlen=2000)
+        self._recent_turn_events: deque[float] = deque(maxlen=4000)
+        self._recent_error_events: deque[float] = deque(maxlen=1000)
 
     async def has_session(self, call_id: str) -> bool:
         return (await self.sessions.get(call_id)) is not None
@@ -245,6 +249,7 @@ class ConversationEngine:
             session.add_message("assistant", deterministic_response["text_to_speak"])
             await self.sessions.save(session)
             latency_ms = int((time.perf_counter() - start) * 1000)
+            self._record_turn_metric(latency_ms)
             logger.bind(call_id=call_id).info(
                 "Turn processed via business-info fast path",
                 latency_ms=latency_ms,
@@ -257,6 +262,7 @@ class ConversationEngine:
             response = await self._llm_turn(session, text, business_context=business_context)
         except Exception:  # noqa: BLE001
             logger.bind(call_id=call_id).exception("LLM turn failed")
+            self._record_error_metric()
             response = {
                 "action": "speak",
                 "text_to_speak": "I'm sorry, I'm having a brief issue. Could you repeat that?",
@@ -274,6 +280,7 @@ class ConversationEngine:
         await self.sessions.save(session)
 
         latency_ms = int((time.perf_counter() - start) * 1000)
+        self._record_turn_metric(latency_ms)
         logger.bind(call_id=call_id).info(
             "Turn processed",
             latency_ms=latency_ms,
@@ -282,6 +289,44 @@ class ConversationEngine:
         )
 
         return response
+
+    def _record_turn_metric(self, latency_ms: float) -> None:
+        now = time.time()
+        self._recent_turn_events.append(now)
+        self._recent_turn_latencies_ms.append((now, float(latency_ms)))
+        self._prune_metrics(now)
+
+    def _record_error_metric(self) -> None:
+        now = time.time()
+        self._recent_error_events.append(now)
+        self._prune_metrics(now)
+
+    def _prune_metrics(self, now: float | None = None) -> None:
+        current = now or time.time()
+        hour_ago = current - 3600
+        while self._recent_turn_events and self._recent_turn_events[0] < hour_ago:
+            self._recent_turn_events.popleft()
+        while self._recent_error_events and self._recent_error_events[0] < hour_ago:
+            self._recent_error_events.popleft()
+        while self._recent_turn_latencies_ms and self._recent_turn_latencies_ms[0][0] < hour_ago:
+            self._recent_turn_latencies_ms.popleft()
+
+    def get_recent_runtime_metrics(self) -> dict[str, float]:
+        self._prune_metrics()
+        avg_latency_seconds = 0.0
+        if self._recent_turn_latencies_ms:
+            avg_latency_seconds = (
+                sum(latency for _, latency in self._recent_turn_latencies_ms) / len(self._recent_turn_latencies_ms)
+            ) / 1000.0
+        api_error_rate = 0.0
+        if self._recent_turn_events:
+            api_error_rate = (len(self._recent_error_events) / len(self._recent_turn_events)) * 100.0
+        return {
+            "avg_response_latency_seconds": round(avg_latency_seconds, 2),
+            "api_error_rate_percent": round(api_error_rate, 2),
+            "recent_turn_count": float(len(self._recent_turn_events)),
+            "recent_error_count": float(len(self._recent_error_events)),
+        }
 
     def _capture_incremental_details(self, session: CallSession, user_text: str) -> None:
         text = (user_text or "").strip()
