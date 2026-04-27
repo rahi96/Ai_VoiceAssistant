@@ -98,7 +98,6 @@ class CallDetail(BaseModel):
 @router.get("/system-health", response_model=SystemHealthDashboardResponse)
 async def get_system_health_dashboard(
     request: Request,
-    agent_id: str | None = None,
     store: CallStore = Depends(_get_call_store),
 ) -> SystemHealthDashboardResponse:
     settings = get_settings()
@@ -108,7 +107,7 @@ async def get_system_health_dashboard(
         "api_error_rate_percent": 0.0,
     }
 
-    all_calls = store.get_calls(agent_id=agent_id, limit=5000, include_test=True)
+    all_calls = store.get_calls(limit=5000, include_test=True)
     now = time.time()
     last_24h_cutoff = now - 86400
     month_start = _month_start_timestamp(now)

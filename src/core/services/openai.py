@@ -63,6 +63,10 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Caller's phone number for confirmation callbacks.",
                     },
+                    "guest_count": {
+                        "type": "integer",
+                        "description": "Number of guests or attendees for booking/reservation style services.",
+                    },
                     "property_type": {
                         "type": "string",
                         "enum": ["apartment", "villa", "office", "shop", "other"],
@@ -110,6 +114,38 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "The booking reference ID.",
                     },
+                },
+                "required": ["booking_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "modify_booking",
+            "description": "Modify an existing booking by its ID when the business policy allows it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "booking_id": {"type": "string", "description": "The booking reference ID."},
+                    "preferred_date": {"type": "string", "description": "Updated booking date, if requested."},
+                    "preferred_time": {"type": "string", "description": "Updated booking time, if requested."},
+                    "location": {"type": "string", "description": "Updated location, if requested."},
+                    "notes": {"type": "string", "description": "Any extra modification details."},
+                },
+                "required": ["booking_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_booking",
+            "description": "Cancel an existing booking by its ID when the business policy allows it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "booking_id": {"type": "string", "description": "The booking reference ID."},
                 },
                 "required": ["booking_id"],
             },

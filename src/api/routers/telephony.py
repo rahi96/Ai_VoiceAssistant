@@ -80,6 +80,12 @@ async def inbound_webhook(
                 caller_number=payload.from_number,
                 called_number=payload.to_number,
             )
+            if greeting.get("action") == "hangup":
+                await engine.end_call(call_id)
+                stores.clear(call_id)
+                ncco = vonage_client.build_talk_ncco(greeting["text"])
+                ncco.append(vonage_client.build_hangup_ncco())
+                return TelephonyResponse(ncco=ncco)
             if not speech_text:
                 stores.error_count.pop(call_id, None)
                 ncco = vonage_client.build_talk_ncco(greeting["text"])

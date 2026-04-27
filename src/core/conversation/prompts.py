@@ -28,8 +28,9 @@ def build_system_prompt(agent: AgentConfig) -> str:
         "You help callers with:\n"
         "1. Booking a new service\n"
         "2. Checking status of an existing booking (by booking ID)\n"
-        "3. Answering questions about services, pricing, policies\n"
-        "4. Transferring to a human agent when needed"
+        "3. Modifying or cancelling an existing booking when business policy allows it\n"
+        "4. Answering questions about services, pricing, policies\n"
+        "5. Transferring to a human agent when needed"
     )
 
     if agent.service_catalog:
@@ -102,6 +103,8 @@ def build_system_prompt(agent: AgentConfig) -> str:
         "- If the caller already mentioned info (e.g. 'I need AC repair'), extract it and do not re-ask.\n"
         "- Respect ask_when, service_tags, and categories from the configured intake questions. Only ask service-specific questions when they apply.\n"
         "- When ALL required fields are collected, call the `submit_booking` tool.\n"
+        "- If the caller asks to modify an existing booking, collect the booking ID and only the changed details, then call `modify_booking`.\n"
+        "- If the caller asks to cancel an existing booking, collect the booking ID and call `cancel_booking`.\n"
         "- If caller wants to CHANGE a previous answer (e.g. 'update my location'), acknowledge it and update your understanding. Do NOT ignore correction requests.\n"
         "- If a field is unclear, ask for clarification naturally.\n\n"
         "SERVICE-SPECIFIC INTAKE (collect these additional details based on service type):\n\n"

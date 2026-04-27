@@ -96,7 +96,7 @@ def test_system_health_dashboard_route(client, monkeypatch):
     client.app.state.conversation_engine = _FakeEngine()
     client.app.state.routing_store = _HealthyRoutingStore()
 
-    response = client.get("/api/v1/analytics/system-health?agent_id=31")
+    response = client.get("/api/v1/analytics/system-health")
 
     assert response.status_code == 200
     body = response.json()

@@ -134,6 +134,30 @@ class ServiceInfo(BaseModel):
         return self
 
 
+class SubscriptionFeature(BaseModel):
+    feature_identifier: str
+    enabled: bool = True
+    limit: float | None = None
+    total_usage: float = 0.0
+    overage_price: float | None = None
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class SubscriptionPolicy(BaseModel):
+    active: bool = False
+    status: str = "inactive"
+    is_trial: bool = False
+    allow_overage: bool = False
+    access_granted: bool = True
+    expires_at: str | None = None
+    trial_expires_at: str | None = None
+    denial_reason: str = ""
+    features: list[SubscriptionFeature] = Field(default_factory=list)
+
+    model_config = ConfigDict(extra="ignore")
+
+
 class AgentConfig(BaseModel):
     agent_id: str = Field(...)
     business_name: str = Field(default="Local Home Services Bahrain")
@@ -147,6 +171,7 @@ class AgentConfig(BaseModel):
     language_voice_map: dict[str, str] = Field(default_factory=dict)
     selected_voice_id: int | None = Field(default=None)
     selected_language_id: int | None = Field(default=None)
+    subscription_policy: SubscriptionPolicy = Field(default_factory=SubscriptionPolicy)
     fallback_phone: str | None = Field(default=None)
     max_call_duration_minutes: int = Field(default=15, ge=1, le=60)
     coverage_country: str = Field(default="")

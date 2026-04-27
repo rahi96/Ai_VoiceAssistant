@@ -287,11 +287,11 @@ def test_track_booking_returns_status(client):
     }
     client.app.dependency_overrides.update(deps_override)
 
-    response = client.post("/api/v1/agent/track-booking", json={"booking_id": "DUMMY-10001"})
+    response = client.post("/api/v1/agent/track-booking", json={"booking_id": "BOOK-10001"})
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "scheduled"
-    assert body["booking_ref"] == "DUMMY-10001"
+    assert body["booking_ref"] == "BOOK-10001"
 
     client.app.dependency_overrides.clear()
 

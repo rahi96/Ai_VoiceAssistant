@@ -513,8 +513,8 @@ async def test_start(
     return TestResponse(
         session_id=session_id,
         text=result["text"],
-        action="speak",
-        is_active=True,
+        action=result.get("action", "speak"),
+        is_active=result.get("action") != "hangup",
     )
 
 
@@ -535,8 +535,8 @@ async def test_voice_start(
         text=result["text"],
         audio_url=result.get("audio_url"),
         transcript=None,
-        action="speak",
-        is_active=True,
+        action=result.get("action", "speak"),
+        is_active=result.get("action") != "hangup",
         transfer_number=None,
     )
 

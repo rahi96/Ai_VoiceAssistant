@@ -1,8 +1,12 @@
 import asyncio
+import json
+from datetime import timedelta
 
 import httpx
 
 from src.core.services.backend_client import BackendClient
+from src.core.services.calendly import CalendlyService
+from src.core.services.google_workspace import GoogleWorkspaceService
 
 
 BUSINESS_PAYLOAD = [
@@ -48,6 +52,31 @@ BUSINESS_PAYLOAD = [
         ],
         "address": "House 22, Road 15, Mirpur, Dhaka, Bangladesh",
         "timezone": "pacific",
+        "subscription": {
+            "subscription": {
+                "id": 15,
+                "active": True,
+                "status": "active",
+                "is_trial": False,
+                "trial_end": None,
+                "current_period_start": None,
+                "current_period_end": None,
+                "provider": "stripe",
+                "created_at": "2026-04-21T03:01:05.557195Z",
+                "allow_overage": False,
+            },
+            "features_and_usage": [
+                {
+                    "feature": {
+                        "feature_identifier": "call_duration",
+                        "value": "5.00",
+                        "overage_price": "1.45",
+                    },
+                    "total_usage": 0,
+                }
+            ],
+        },
+        "integrations": [],
         "is_active": True,
     }
 ]
@@ -200,10 +229,17 @@ def _make_root_client() -> BackendClient:
 def _make_ai_business_client() -> BackendClient:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if url == "http://example.test/api/business/businesses/ai-business/?agent_id=1":
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
             auth = request.headers.get("Authorization", "")
             assert auth.startswith("Bearer ")
-            return httpx.Response(200, json=BUSINESS_PAYLOAD[0])
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "message": "Business retrieved successfully.",
+                    "data": BUSINESS_PAYLOAD[0],
+                },
+            )
         if url == "http://example.test/api/agent/intake-questions/":
             return httpx.Response(200, json=INTAKE_PAYLOAD)
         if url == "http://example.test/api/agent/languages/":
@@ -226,6 +262,210 @@ def _make_ai_business_client() -> BackendClient:
     )
 
 
+def _make_google_booking_client() -> BackendClient:
+    google_payload = dict(BUSINESS_PAYLOAD[0])
+    google_payload["integrations"] = [
+        {
+            "provider": "google_calendar",
+            "label": "Google Calendar",
+            "is_connected": True,
+            "access_token": "google-access-token",
+            "refresh_token": "google-refresh-token",
+        }
+    ]
+    created_event: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": google_payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        if url == "https://www.googleapis.com/calendar/v3/calendars/primary/events" and request.method == "POST":
+            payload = json.loads(request.content.decode())
+            created_event.update(
+                {
+                    "id": "evt_123",
+                    "status": "confirmed",
+                    "summary": payload["summary"],
+                    "description": payload["description"],
+                    "location": payload.get("location"),
+                    "start": payload["start"],
+                    "end": payload["end"],
+                    "extendedProperties": payload["extendedProperties"],
+                    "htmlLink": "https://calendar.google.com/event?eid=evt_123",
+                }
+            )
+            return httpx.Response(200, json=created_event)
+        if url.startswith("https://www.googleapis.com/calendar/v3/calendars/primary/events?") and request.method == "GET":
+            query = request.url.params.get("privateExtendedProperty", "")
+            private = (created_event.get("extendedProperties") or {}).get("private", {})
+            if query == f"booking_ref={private.get('booking_ref')}" or query == f"short_booking_id={private.get('short_booking_id')}":
+                return httpx.Response(200, json={"items": [created_event]})
+            return httpx.Response(200, json={"items": []})
+        if url == "https://www.googleapis.com/calendar/v3/calendars/primary/events/evt_123" and request.method == "PATCH":
+            payload = json.loads(request.content.decode())
+            if "start" in payload:
+                created_event["start"] = payload["start"]
+            if "end" in payload:
+                created_event["end"] = payload["end"]
+            if "location" in payload:
+                created_event["location"] = payload["location"]
+            if "description" in payload:
+                created_event["description"] = payload["description"]
+            return httpx.Response(200, json=created_event)
+        if url == "https://www.googleapis.com/calendar/v3/calendars/primary/events/evt_123" and request.method == "DELETE":
+            created_event["status"] = "cancelled"
+            return httpx.Response(204)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    return BackendClient(
+        client=client,
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+    )
+
+
+def _make_calendly_booking_client() -> BackendClient:
+    calendly_payload = dict(BUSINESS_PAYLOAD[0])
+    calendly_payload["integrations"] = [
+        {
+            "provider": "calendly",
+            "label": "Calendly",
+            "is_connected": True,
+            "access_token": "calendly-access-token",
+            "refresh_token": "calendly-refresh-token",
+        }
+    ]
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": calendly_payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        if url == "https://api.calendly.com/users/me":
+            return httpx.Response(
+                200,
+                json={
+                    "resource": {
+                        "uri": "https://api.calendly.com/users/user-123",
+                        "current_organization": "https://api.calendly.com/organizations/org-123",
+                        "timezone": "America/New_York",
+                    }
+                },
+            )
+        if url == "https://api.calendly.com/event_types?organization=https%3A%2F%2Fapi.calendly.com%2Forganizations%2Forg-123&count=100":
+            return httpx.Response(
+                200,
+                json={
+                    "collection": [
+                        {
+                            "uri": "https://api.calendly.com/event_types/event-type-123",
+                            "name": "Late Night Group Booking",
+                            "slug": "late-night-group-booking",
+                            "active": True,
+                            "locations": [{"kind": "google_conference"}],
+                        }
+                    ]
+                },
+            )
+        if url.startswith("https://api.calendly.com/event_type_available_times?"):
+            return httpx.Response(
+                200,
+                json={
+                    "collection": [
+                        {
+                            "start_time": "2026-04-28T21:30:00Z",
+                            "status": "available",
+                            "invitees_remaining": 1,
+                        }
+                    ]
+                },
+            )
+        if url == "https://api.calendly.com/invitees" and request.method == "POST":
+            state.update(
+                {
+                    "event_uuid": "event-123",
+                    "event_uri": "https://api.calendly.com/scheduled_events/event-123",
+                    "invitee_uri": "https://api.calendly.com/scheduled_events/event-123/invitees/invitee-123",
+                }
+            )
+            return httpx.Response(
+                201,
+                json={
+                    "resource": {
+                        "uri": state["invitee_uri"],
+                        "event": state["event_uri"],
+                        "cancel_url": "https://calendly.com/cancellations/test",
+                        "reschedule_url": "https://calendly.com/reschedulings/test",
+                    }
+                },
+            )
+        if url == "https://api.calendly.com/scheduled_events/event-123":
+            return httpx.Response(
+                200,
+                json={
+                    "resource": {
+                        "uri": "https://api.calendly.com/scheduled_events/event-123",
+                        "name": "Late Night Group Booking",
+                        "status": state.get("status", "active"),
+                        "start_time": "2026-04-28T21:30:00Z",
+                        "end_time": "2026-04-28T22:00:00Z",
+                        "location": {"location": "Dhaka, Bangladesh"},
+                    }
+                },
+            )
+        if url == "https://api.calendly.com/scheduled_events/event-123/invitees/invitee-123":
+            return httpx.Response(
+                200,
+                json={
+                    "resource": {
+                        "uri": "https://api.calendly.com/scheduled_events/event-123/invitees/invitee-123",
+                        "cancel_url": "https://calendly.com/cancellations/test",
+                        "reschedule_url": "https://calendly.com/reschedulings/test",
+                    }
+                },
+            )
+        if url == "https://api.calendly.com/scheduled_events/event-123/cancellation" and request.method == "POST":
+            state["status"] = "canceled"
+            return httpx.Response(200, json={"resource": {"status": "canceled"}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    return BackendClient(
+        client=client,
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+        calendly_client_id="cal-client-id",
+        calendly_client_secret="cal-client-secret",
+    )
+
+
 def test_fetch_agent_config_from_business_catalog():
     backend = _make_client()
     config = asyncio.run(backend.fetch_agent_config("1"))
@@ -243,7 +483,43 @@ def test_fetch_agent_config_from_business_catalog():
     assert config.language_voice_map["es"] == "voice-es-selected"
     assert config.selected_voice_id == 14
     assert config.selected_language_id == 14
+    assert config.subscription_policy.access_granted is True
+    assert config.subscription_policy.features[0].feature_identifier == "call_duration"
     assert config.intake_questions[0].question.startswith("Are you currently pregnant")
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_sanitizes_unprofessional_greeting():
+    payload = dict(BUSINESS_PAYLOAD[0])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            custom = dict(AGENTS_PAYLOAD[0])
+            custom["greeting_message"] = "How are you? How can I help you?"
+            return httpx.Response(200, json=[custom])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+    config = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert config.greeting == "Hello, thank you for calling Urban Glow Salon. How can I help you today?"
 
     asyncio.run(backend.client.aclose())
 
@@ -269,6 +545,7 @@ def test_fetch_agent_config_uses_ai_business_route_with_service_jwt():
     assert config.business_name == "Urban Glow Salon"
     assert config.selected_voice_id == 14
     assert config.selected_language_id == 14
+    assert config.subscription_policy.access_granted is True
 
     asyncio.run(backend.client.aclose())
 
@@ -381,3 +658,353 @@ def test_build_business_query_answer_avoids_irrelevant_faq_leakage_for_payment_q
     assert "takeaway" not in result["answer"].lower()
 
     asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_blocks_expired_trial_without_overage():
+    payload = dict(BUSINESS_PAYLOAD[0])
+    payload["subscription"] = {
+        "subscription": {
+            "active": False,
+            "status": "inactive",
+            "is_trial": True,
+            "trial_end": "2026-04-01T00:00:00Z",
+            "allow_overage": False,
+        },
+        "features_and_usage": [],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+    config = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert config.subscription_policy.access_granted is False
+    assert config.subscription_policy.denial_reason == "Trial expired."
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_allows_overage_when_subscription_expired():
+    payload = dict(BUSINESS_PAYLOAD[0])
+    payload["subscription"] = {
+        "subscription": {
+            "active": False,
+            "status": "inactive",
+            "is_trial": False,
+            "current_period_end": "2026-04-01T00:00:00Z",
+            "allow_overage": True,
+        },
+        "features_and_usage": [],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+    config = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert config.subscription_policy.access_granted is True
+    assert config.subscription_policy.status == "overage"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_allows_calls_when_subscription_payload_is_unavailable_string():
+    payload = dict(BUSINESS_PAYLOAD[0])
+    payload["subscription"] = "No subscription data available"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+    config = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert config.subscription_policy.access_granted is True
+    assert config.subscription_policy.status == "unknown"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_google_calendar_booking_flow_supports_create_track_modify_cancel():
+    backend = _make_google_booking_client()
+
+    created = asyncio.run(
+        backend.book_service(
+            "1",
+            {
+                "service_type": "Special haircut",
+                "location": "Dhaka",
+                "preferred_date": "15 April 2026",
+                "preferred_time": "9:30 PM",
+                "customer_name": "Mr. Copper",
+                "customer_phone": "01756552585",
+            },
+        )
+    )
+    assert created["status"] == "confirmed"
+    assert created["external_booking_id"] == "evt_123"
+    assert created["booking_ref"].startswith("GCAL-")
+
+    tracked = asyncio.run(backend.track_booking(created["booking_ref"], agent_id="1"))
+    assert tracked["status"] == "confirmed"
+    assert tracked["external_booking_id"] == "evt_123"
+
+    updated = asyncio.run(
+        backend.modify_booking(
+            booking_id=created["booking_ref"],
+            agent_id="1",
+            preferred_time="8:30 PM",
+            location="Gulshan, Dhaka",
+            notes="Customer requested an earlier slot.",
+        )
+    )
+    assert updated["status"] == "updated"
+    assert updated["location"] == "Gulshan, Dhaka"
+
+    cancelled = asyncio.run(backend.cancel_booking(booking_id=created["booking_ref"], agent_id="1"))
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["external_booking_id"] == "evt_123"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_google_calendar_booking_failure_does_not_fall_back_to_synthetic_local_booking():
+    google_payload = dict(BUSINESS_PAYLOAD[0])
+    google_payload["integrations"] = [
+        {
+            "provider": "google_calendar",
+            "label": "Google Calendar",
+            "is_connected": True,
+            "access_token": "google-access-token",
+            "refresh_token": "google-refresh-token",
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            return httpx.Response(200, json={"success": True, "data": google_payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        if url == "https://www.googleapis.com/calendar/v3/calendars/primary/events" and request.method == "POST":
+            return httpx.Response(401, json={"error": {"message": "Invalid Credentials"}})
+        if url == "https://oauth2.googleapis.com/token" and request.method == "POST":
+            return httpx.Response(401, json={"error": "invalid_grant"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+        google_client_id="client-id",
+        google_client_secret="client-secret",
+    )
+
+    result = asyncio.run(
+        backend.book_service(
+            "1",
+            {
+                "service_type": "Special haircut",
+                "location": "Dhaka",
+                "preferred_date": "15 April 2026",
+                "preferred_time": "9:30 PM",
+                "customer_name": "Mr. Copper",
+                "customer_phone": "01756552585",
+            },
+        )
+    )
+
+    assert result["status"] == "error"
+    assert result["provider"] == "google_calendar"
+    assert "couldn't finalize your booking" in result["message"].lower()
+    assert "booking_ref" not in result or not result["booking_ref"]
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_calendly_booking_flow_supports_create_track_cancel_and_reschedule_hint():
+    backend = _make_calendly_booking_client()
+
+    created = asyncio.run(
+        backend.book_service(
+            "1",
+            {
+                "service_type": "Late Night Group Booking",
+                "location": "Dhaka, Bangladesh",
+                "preferred_date": "28 April 2026",
+                "preferred_time": "9:30 PM",
+                "customer_name": "Mr. Copper",
+                "customer_phone": "01756552585",
+            },
+        )
+    )
+    assert created["provider"] == "calendly"
+    assert created["status"] == "confirmed"
+    assert created["booking_ref"].startswith("CLDY-")
+    assert created["external_booking_id"] == "event-123"
+    assert created["cancel_url"] == "https://calendly.com/cancellations/test"
+
+    tracked = asyncio.run(backend.track_booking(created["booking_ref"], agent_id="1"))
+    assert tracked["provider"] == "calendly"
+    assert tracked["status"] == "confirmed"
+    assert tracked["external_booking_id"] == "event-123"
+
+    modified = asyncio.run(
+        backend.modify_booking(
+            booking_id=created["booking_ref"],
+            agent_id="1",
+            preferred_time="8:30 PM",
+        )
+    )
+    assert modified["status"] == "unsupported"
+    assert modified["provider"] == "calendly"
+    assert modified["reschedule_url"] == "https://calendly.com/reschedulings/test"
+
+    cancelled = asyncio.run(backend.cancel_booking(booking_id=created["booking_ref"], agent_id="1"))
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["provider"] == "calendly"
+    assert cancelled["external_booking_id"] == "event-123"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_resolve_agent_id_for_inbound_uses_default_without_hitting_ai_business_route():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Should not request backend for inbound resolution: {request.url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+
+    resolved = asyncio.run(backend.resolve_agent_id_for_inbound("+19999999999"))
+
+    assert resolved == "default"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_post_call_report_retries_with_service_jwt_after_forbidden():
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.headers.get("Authorization", ""), str(request.url)))
+        if str(request.url) == "http://example.test/api/calls/call-info/" and len(calls) == 1:
+            return httpx.Response(403, json={"detail": "Forbidden"})
+        if str(request.url) == "http://example.test/api/calls/call-info/" and len(calls) == 2:
+            assert request.headers.get("Authorization", "").startswith("Bearer ")
+            return httpx.Response(200, json={"status": "completed", "detail": "ok"})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+
+    response = asyncio.run(backend.post_call_report({"call_id": "call-1", "call_analytics": {"call_id": "call-1", "outcome": "completed"}}))
+
+    assert response["status"] == "completed"
+    assert len(calls) == 2
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_google_workspace_parses_partial_dates_and_weekdays():
+    assert GoogleWorkspaceService._parse_date("28th April") is not None
+    assert GoogleWorkspaceService._parse_date("Thursday") is not None
+
+
+def test_google_workspace_parse_schedule_respects_timezone_date():
+    parsed = GoogleWorkspaceService._parse_schedule("1st May 2026", "7:30 p.m.", "Asia/Dhaka")
+
+    assert parsed is not None
+    assert parsed.year == 2026
+    assert parsed.month == 5
+    assert parsed.day == 1
+    assert parsed.hour == 19
+    assert parsed.minute == 30
+    assert parsed.utcoffset() == timedelta(hours=6)
+
+
+def test_calendly_parse_schedule_uses_timezone_aware_google_logic():
+    parsed = CalendlyService._parse_schedule("1st May 2026", "7:30 p.m.", "Asia/Dhaka")
+
+    assert parsed is not None
+    assert parsed.year == 2026
+    assert parsed.month == 5
+    assert parsed.day == 1
+    assert parsed.hour == 19
+    assert parsed.minute == 30
+    assert parsed.utcoffset() == timedelta(hours=6)

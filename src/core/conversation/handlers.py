@@ -10,9 +10,41 @@ actions requested by the LLM via function calls:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from loguru import logger
+
+
+def _normalize_location_tokens(value: str) -> set[str]:
+    text = (value or "").lower()
+    text = text.replace(",", " ")
+    text = " ".join(text.split())
+    parts = [part for part in re.split(r"[^a-z0-9]+", text) if part and len(part) > 1]
+    stopwords = {"city", "area", "district", "state", "country", "within", "located", "bangladesh"}
+    return {part for part in parts if part not in stopwords}
+
+
+def _location_in_coverage(location: str, coverage_country: str, coverage_areas: list[str]) -> bool:
+    location_lower = (location or "").lower().strip()
+    if not location_lower:
+        return False
+
+    if coverage_country and coverage_country.lower() in location_lower:
+        return True
+
+    location_tokens = _normalize_location_tokens(location)
+    if not location_tokens:
+        return False
+
+    for area in coverage_areas:
+        area_lower = (area or "").lower().strip()
+        if area_lower and (area_lower in location_lower or location_lower in area_lower):
+            return True
+        area_tokens = _normalize_location_tokens(area)
+        if area_tokens and (area_tokens <= location_tokens or location_tokens <= area_tokens or bool(area_tokens & location_tokens)):
+            return True
+    return False
 
 
 async def execute_tool_call(
@@ -30,6 +62,12 @@ async def execute_tool_call(
 
     if tool_name == "track_booking":
         return await _handle_track_booking(arguments, backend_client, agent_config, session_state)
+
+    if tool_name == "modify_booking":
+        return await _handle_modify_booking(arguments, backend_client, agent_config, session_state)
+
+    if tool_name == "cancel_booking":
+        return await _handle_cancel_booking(arguments, backend_client, agent_config, session_state)
 
     if tool_name == "transfer_to_human":
         return _handle_transfer(arguments, agent_config, session_state)
@@ -54,6 +92,18 @@ async def _handle_submit_booking(
     preferred_date = args.get("preferred_date", "")
     customer_name = args.get("customer_name", "")
     customer_phone = args.get("customer_phone", "")
+    guest_count = args.get("guest_count")
+
+    existing_customer = session_state.get("customer_details", {})
+    existing_booking = session_state.get("order_or_booking", {})
+    service_type = service_type or existing_booking.get("service_type", "")
+    location = location or existing_customer.get("location") or existing_booking.get("location", "")
+    preferred_time = preferred_time or existing_booking.get("preferred_time", "")
+    preferred_date = preferred_date or existing_booking.get("preferred_date", "")
+    customer_name = customer_name or existing_customer.get("name", "")
+    customer_phone = customer_phone or existing_customer.get("phone_number", "")
+    if guest_count in (None, ""):
+        guest_count = existing_booking.get("guest_count")
 
     session_state["interaction_type"] = "booking"
     session_state["customer_details"] = {
@@ -61,6 +111,7 @@ async def _handle_submit_booking(
         **({"name": customer_name} if customer_name else {}),
         **({"phone_number": customer_phone} if customer_phone else {}),
         **({"location": location} if location else {}),
+        **({"guest_count": guest_count} if guest_count not in (None, "") else {}),
     }
     session_state["order_or_booking"] = {
         **session_state.get("order_or_booking", {}),
@@ -70,15 +121,13 @@ async def _handle_submit_booking(
         **({"location": location} if location else {}),
         **({"preferred_date": preferred_date} if preferred_date else {}),
         **({"preferred_time": preferred_time} if preferred_time else {}),
+        **({"guest_count": guest_count} if guest_count not in (None, "") else {}),
         "status": session_state.get("order_or_booking", {}).get("status", "pending"),
     }
 
     # Validate coverage
     if agent_config.coverage_areas:
-        location_lower = location.lower()
-        country_match = agent_config.coverage_country and agent_config.coverage_country.lower() in location_lower
-        area_match = any(area.lower() in location_lower for area in agent_config.coverage_areas)
-        if not country_match and not area_match:
+        if not _location_in_coverage(location, getattr(agent_config, "coverage_country", ""), list(agent_config.coverage_areas)):
             return {
                 "status": "out_of_coverage",
                 "message": (
@@ -114,6 +163,8 @@ async def _handle_submit_booking(
         answers["customer_name"] = customer_name
     if customer_phone:
         answers["customer_phone"] = customer_phone
+    if guest_count not in (None, ""):
+        answers["guest_count"] = guest_count
     # Service-specific details
     if args.get("property_type"):
         answers["property_type"] = args["property_type"]
@@ -136,13 +187,27 @@ async def _handle_submit_booking(
             answers=answers,
         )
 
-        booking_ref = result.get("booking_ref", "")
-        short_id = result.get("short_booking_id", "")
+        booking_ref = str(result.get("booking_ref") or "").strip()
+        short_id = str(result.get("short_booking_id") or "").strip()
+        result_status = str(result.get("status") or "").strip().lower()
+        success_statuses = {"confirmed", "scheduled", "created", "booked", "completed"}
+        has_reference = bool(booking_ref or short_id)
+        is_success = result_status in success_statuses and has_reference
+        normalized_status = "confirmed" if is_success else (result_status or "error")
+        user_message = str(result.get("message") or "").strip()
+        if not is_success and normalized_status in success_statuses:
+            # Provider returned a success-like status but no usable booking reference.
+            normalized_status = "error"
+            if not user_message:
+                user_message = (
+                    "I couldn't finalize your booking in the connected scheduling system right now. "
+                    "Please try again shortly or let me connect you to a human agent."
+                )
 
         # Store in session state for later reference
         session_state["last_booking_ref"] = booking_ref
         session_state["last_short_id"] = short_id
-        session_state["booking_completed"] = True
+        session_state["booking_completed"] = is_success
         session_state["interaction_type"] = "booking"
         session_state["customer_details"] = {
             **session_state.get("customer_details", {}),
@@ -158,11 +223,12 @@ async def _handle_submit_booking(
             "preferred_time": preferred_time,
             "booking_ref": booking_ref,
             "short_booking_id": short_id,
-            "status": result.get("status", "confirmed"),
+            "status": normalized_status,
+            **({"guest_count": guest_count} if guest_count not in (None, "") else {}),
             "service_specific_details": {
                 key: value
                 for key, value in answers.items()
-                if key not in {"service_type", "location", "preferred_date", "preferred_time", "customer_name", "customer_phone"}
+                if key not in {"service_type", "location", "preferred_date", "preferred_time", "customer_name", "customer_phone", "guest_count"}
                 and value not in (None, "")
             },
         }
@@ -173,10 +239,10 @@ async def _handle_submit_booking(
         }
 
         return {
-            "status": "confirmed",
+            "status": normalized_status,
             "booking_ref": booking_ref,
             "short_booking_id": short_id,
-            "message": result.get("message", "Booking confirmed."),
+            "message": user_message or ("Booking confirmed." if is_success else "I couldn't finalize your booking right now."),
             "service": matched_service,
             "location": location,
             "date": preferred_date,
@@ -225,6 +291,71 @@ async def _handle_track_booking(
     except Exception as exc:  # noqa: BLE001
         logger.exception("Tracking failed")
         return {"status": "error", "message": f"Could not look up booking: {exc}"}
+
+
+async def _handle_modify_booking(
+    args: dict[str, Any],
+    backend_client: Any,
+    agent_config: Any,
+    session_state: dict[str, Any],
+) -> dict[str, Any]:
+    booking_id = args.get("booking_id", "").strip()
+
+    if not booking_id:
+        return {"status": "missing_id", "message": "No booking ID provided."}
+
+    try:
+        result = await backend_client.modify_booking(
+            booking_id=booking_id,
+            agent_id=agent_config.agent_id,
+            preferred_date=args.get("preferred_date"),
+            preferred_time=args.get("preferred_time"),
+            location=args.get("location"),
+            notes=args.get("notes"),
+        )
+        session_state["interaction_type"] = "booking"
+        session_state["order_or_booking"] = {
+            **session_state.get("order_or_booking", {}),
+            "type": "booking",
+            "booking_ref": result.get("booking_ref", booking_id),
+            "status": result.get("status", "updated"),
+            **({"preferred_date": args.get("preferred_date")} if args.get("preferred_date") else {}),
+            **({"preferred_time": args.get("preferred_time")} if args.get("preferred_time") else {}),
+            **({"location": args.get("location")} if args.get("location") else {}),
+        }
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Modify booking failed")
+        return {"status": "error", "message": f"Could not modify booking: {exc}"}
+
+
+async def _handle_cancel_booking(
+    args: dict[str, Any],
+    backend_client: Any,
+    agent_config: Any,
+    session_state: dict[str, Any],
+) -> dict[str, Any]:
+    booking_id = args.get("booking_id", "").strip()
+
+    if not booking_id:
+        return {"status": "missing_id", "message": "No booking ID provided."}
+
+    try:
+        result = await backend_client.cancel_booking(
+            booking_id=booking_id,
+            agent_id=agent_config.agent_id,
+        )
+        session_state["interaction_type"] = "booking"
+        session_state["order_or_booking"] = {
+            **session_state.get("order_or_booking", {}),
+            "type": "booking",
+            "booking_ref": result.get("booking_ref", booking_id),
+            "status": result.get("status", "cancelled"),
+        }
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Cancel booking failed")
+        return {"status": "error", "message": f"Could not cancel booking: {exc}"}
 
 
 def _handle_transfer(args: dict[str, Any], agent_config: Any, session_state: dict[str, Any]) -> dict[str, Any]:

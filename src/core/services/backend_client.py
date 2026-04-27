@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,6 +13,8 @@ from tenacity import before_sleep_log, retry, retry_if_exception, stop_after_att
 
 from src.api.exceptions import BackendCommunicationError
 from src.core.types import AgentConfig, ServiceInfo
+from src.core.services.calendly import CalendlyService
+from src.core.services.google_workspace import GoogleWorkspaceService
 
 
 def _retryable(exc: Exception) -> bool:
@@ -36,6 +39,10 @@ class BackendClient:
         routing_store: Any | None = None,
         ai_service_jwt_secret: str | None = None,
         ai_service_issuer: str | None = None,
+        google_client_id: str | None = None,
+        google_client_secret: str | None = None,
+        calendly_client_id: str | None = None,
+        calendly_client_secret: str | None = None,
     ):
         self.client = client
         self.base_url = base_url.rstrip("/")
@@ -44,6 +51,16 @@ class BackendClient:
         self.routing_store = routing_store
         self.ai_service_jwt_secret = (ai_service_jwt_secret or "").strip()
         self.ai_service_issuer = (ai_service_issuer or "").strip()
+        self.google_workspace = GoogleWorkspaceService(
+            client=client,
+            client_id=google_client_id,
+            client_secret=google_client_secret,
+        )
+        self.calendly = CalendlyService(
+            client=client,
+            client_id=calendly_client_id,
+            client_secret=calendly_client_secret,
+        )
 
         self.failure_count = 0
         self.circuit_open_until: float | None = None
@@ -97,7 +114,7 @@ class BackendClient:
         return self._agent_route_url("/api/business/businesses/")
 
     def _ai_business_catalog_url(self) -> str:
-        return self._agent_route_url("/api/business/businesses/ai-business/")
+        return self._agent_route_url("/api/business/ai-business/")
 
     def _use_ai_business_route(self) -> bool:
         return bool(self.ai_service_jwt_secret and self.ai_service_issuer)
@@ -386,9 +403,9 @@ class BackendClient:
                 }
             },
             "bookings": {
-                "DUMMY-10001": {
+                "BOOK-10001": {
                     "status": "scheduled",
-                    "booking_ref": "DUMMY-10001",
+                    "booking_ref": "BOOK-10001",
                     "message": "Your AC technician is scheduled today between 6:00 PM and 7:00 PM.",
                     "service_name": "AC Repair and Maintenance",
                     "location": "Manama",
@@ -430,10 +447,13 @@ class BackendClient:
         stop=stop_after_attempt(3),
         before_sleep=before_sleep_log(logger, "WARNING"),
     )
-    async def _post(self, url: str, payload: dict[str, Any]) -> Any:
+    async def _post(self, url: str, payload: dict[str, Any], *, headers: dict[str, str] | None = None) -> Any:
         self._ensure_circuit()
+        request_headers = dict(self._headers)
+        if headers:
+            request_headers.update(headers)
         try:
-            response = await self.client.post(url, headers=self._headers, json=payload, follow_redirects=True)
+            response = await self.client.post(url, headers=request_headers, json=payload, follow_redirects=True)
             response.raise_for_status()
             self._record_success()
             return response.json()
@@ -450,7 +470,14 @@ class BackendClient:
         try:
             response = await self._post(url, payload)
         except HTTPError as exc:
-            raise BackendCommunicationError(f"Failed to post call report: {exc}") from exc
+            response_obj = getattr(exc, "response", None)
+            if response_obj is not None and response_obj.status_code in {401, 403} and self._use_ai_business_route():
+                try:
+                    response = await self._post(url, payload, headers=self._service_jwt_headers())
+                except HTTPError as service_exc:
+                    raise BackendCommunicationError(f"Failed to post call report: {service_exc}") from service_exc
+            else:
+                raise BackendCommunicationError(f"Failed to post call report: {exc}") from exc
         if not isinstance(response, dict):
             raise BackendCommunicationError("Call report endpoint returned an unexpected response.")
         return response
@@ -481,6 +508,122 @@ class BackendClient:
         if len(parts) >= 2:
             return f"{parts[0]}:{parts[1]}"
         return value
+
+    @staticmethod
+    def _parse_datetime(value: Any) -> datetime | None:
+        if not value:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _parse_float(value: Any) -> float | None:
+        if value in (None, ""):
+            return None
+        try:
+            return float(str(value))
+        except (TypeError, ValueError):
+            return None
+
+    def _normalize_subscription_policy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_subscription = payload.get("subscription")
+        wrapper = raw_subscription if isinstance(raw_subscription, dict) else {}
+        subscription = wrapper.get("subscription") if isinstance(wrapper.get("subscription"), dict) else {}
+        features = wrapper.get("features_and_usage") if isinstance(wrapper.get("features_and_usage"), list) else []
+
+        # Some backend responses return a plain string like "No subscription data available".
+        # In that case we fail open to avoid blocking all calls due to missing billing metadata.
+        if not wrapper and not subscription:
+            return {
+                "active": True,
+                "status": "unknown",
+                "is_trial": False,
+                "allow_overage": False,
+                "access_granted": True,
+                "expires_at": None,
+                "trial_expires_at": None,
+                "denial_reason": "",
+                "features": [],
+            }
+
+        active = bool(subscription.get("active"))
+        status = str(subscription.get("status") or ("active" if active else "inactive")).strip().lower() or "inactive"
+        is_trial = bool(subscription.get("is_trial"))
+
+        allow_overage = bool(
+            subscription.get("allow_overage")
+            or (subscription.get("plan") if isinstance(subscription.get("plan"), dict) else {}).get("allow_overage")
+            or wrapper.get("allow_overage")
+        )
+
+        current_period_end = self._parse_datetime(subscription.get("current_period_end"))
+        trial_end = self._parse_datetime(subscription.get("trial_end"))
+        created_at = self._parse_datetime(subscription.get("created_at")) or self._parse_datetime(payload.get("created_at"))
+        if is_trial and trial_end is None and created_at is not None:
+            trial_end = created_at + timedelta(days=7)
+
+        now = datetime.now(UTC)
+        access_granted = False
+        denial_reason = ""
+        expires_at = current_period_end or trial_end
+
+        if active and status == "active":
+            if current_period_end is None or current_period_end >= now:
+                access_granted = True
+            elif allow_overage:
+                access_granted = True
+                status = "overage"
+            else:
+                denial_reason = "Subscription expired."
+        elif is_trial:
+            if trial_end is None or trial_end >= now:
+                access_granted = True
+                status = "trial"
+            elif allow_overage:
+                access_granted = True
+                status = "overage"
+            else:
+                denial_reason = "Trial expired."
+        elif allow_overage:
+            access_granted = True
+            status = "overage"
+        else:
+            denial_reason = "Subscription inactive."
+
+        normalized_features: list[dict[str, Any]] = []
+        for item in features:
+            if not isinstance(item, dict):
+                continue
+            feature = item.get("feature") if isinstance(item.get("feature"), dict) else {}
+            identifier = str(feature.get("feature_identifier") or feature.get("name") or "").strip()
+            if not identifier:
+                continue
+            normalized_features.append(
+                {
+                    "feature_identifier": identifier,
+                    "enabled": access_granted,
+                    "limit": self._parse_float(feature.get("value")),
+                    "total_usage": self._parse_float(item.get("total_usage")) or 0.0,
+                    "overage_price": self._parse_float(feature.get("overage_price")),
+                }
+            )
+
+        return {
+            "active": active,
+            "status": status,
+            "is_trial": is_trial,
+            "allow_overage": allow_overage,
+            "access_granted": access_granted,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "trial_expires_at": trial_end.isoformat() if trial_end else None,
+            "denial_reason": denial_reason,
+            "features": normalized_features,
+        }
 
     def _default_questions_for_business(self, business_type: str) -> list[dict[str, Any]]:
         is_salon = "salon" in business_type.lower() or "spa" in business_type.lower()
@@ -642,6 +785,29 @@ class BackendClient:
                 return str(item.get("content") or "").strip()
         return ""
 
+    @staticmethod
+    def _sanitize_greeting(business_name: str, greeting: str | None) -> str:
+        fallback = f"Hello, thank you for calling {business_name}. How can I help you today?"
+        cleaned = str(greeting or "").strip()
+        if not cleaned:
+            return fallback
+
+        lowered = cleaned.lower()
+        business_lower = business_name.lower().strip()
+        weak_patterns = (
+            "how are you? how can i help you",
+            "how are you and how can i help you",
+            "how can i help you",
+            "how may i help you",
+        )
+        if any(pattern == lowered for pattern in weak_patterns):
+            return fallback
+        if business_lower and business_lower not in lowered and not any(
+            marker in lowered for marker in ("thank you for calling", "this is", "welcome to")
+        ):
+            return fallback
+        return cleaned
+
     def _normalize_business_record(self, payload: dict[str, Any]) -> dict[str, Any]:
         business_name = str(payload.get("name") or payload.get("business_name") or "Business").strip()
         business_type = str(payload.get("business_type") or "").strip()
@@ -664,15 +830,13 @@ class BackendClient:
         if payload.get("business_email"):
             additional_info.append(f"Contact email: {payload['business_email']}")
 
-        greeting = (
-            f"Hello, thank you for calling {business_name}. "
-            "How can I help you today?"
-        )
+        greeting = self._sanitize_greeting(business_name, None)
         return {
             "agent_id": str(payload.get("id") or payload.get("agent_id") or "default"),
             "business_name": business_name,
             "business_category": business_type,
             "greeting": greeting,
+            "subscription_policy": self._normalize_subscription_policy(payload),
             "intake_questions": self._default_questions_for_business(business_type),
             "language": "en",
             "multilingual_enabled": True,
@@ -698,7 +862,13 @@ class BackendClient:
 
     def _select_business_payload(self, payload: Any, agent_id: str | None) -> dict[str, Any]:
         if isinstance(payload, dict):
-            return payload
+            data = payload.get("data")
+            if isinstance(data, dict):
+                return data
+            if isinstance(data, list):
+                payload = data
+            else:
+                return payload
         if not isinstance(payload, list):
             raise BackendCommunicationError("Unsupported business payload shape")
 
@@ -727,6 +897,61 @@ class BackendClient:
         else:
             payload = await self._get(self._business_catalog_url())
         return self._select_business_payload(payload, agent_id)
+
+    @staticmethod
+    def _find_connected_integration(
+        business_payload: dict[str, Any],
+        provider: str,
+    ) -> dict[str, Any] | None:
+        integrations = business_payload.get("integrations") or []
+        if not isinstance(integrations, list):
+            return None
+        target = provider.strip().lower()
+        for item in integrations:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("provider") or "").strip().lower() != target:
+                continue
+            if item.get("is_connected"):
+                return item
+        return None
+
+    @staticmethod
+    def _extract_integration_tokens(integration: dict[str, Any] | None) -> tuple[str, str | None]:
+        if not integration:
+            return "", None
+        access_token = str(integration.get("access_token") or "").strip()
+        refresh_token = str(integration.get("refresh_token") or "").strip() or None
+        return access_token, refresh_token
+
+    @staticmethod
+    def _estimate_service_duration_minutes(agent: AgentConfig, service_name: str) -> int:
+        for service in agent.service_catalog:
+            if service.name == service_name or service.service_id == service_name:
+                price_note = service.price_note or ""
+                match = re.search(r"Duration:\s*(\d+)\s*minutes?", price_note, flags=re.IGNORECASE)
+                if match:
+                    return max(int(match.group(1)), 15)
+        return 60
+
+    @staticmethod
+    def _policy_text_allows_action(policy_text: str, *, deny_patterns: tuple[str, ...]) -> bool:
+        lowered = (policy_text or "").strip().lower()
+        if not lowered:
+            return True
+        return not any(pattern in lowered for pattern in deny_patterns)
+
+    def _allows_booking_cancellation(self, agent: AgentConfig) -> bool:
+        return self._policy_text_allows_action(
+            agent.cancellation_policy,
+            deny_patterns=("no cancellation", "cannot cancel", "non-refundable", "not cancellable", "no refund"),
+        )
+
+    def _allows_booking_modification(self, agent: AgentConfig) -> bool:
+        return self._policy_text_allows_action(
+            agent.cancellation_policy,
+            deny_patterns=("no changes", "cannot modify", "no modification", "cannot reschedule", "no reschedule"),
+        )
 
     @staticmethod
     def _collection_items(payload: Any, candidate_keys: tuple[str, ...]) -> list[Any]:
@@ -979,7 +1204,10 @@ class BackendClient:
             "multilingual_enabled": bool(selected.get("multilingual_enabled", len(unique_supported) > 1)),
         }
         if selected.get("greeting_message"):
-            result["greeting"] = selected.get("greeting_message")
+            result["greeting"] = self._sanitize_greeting(
+                str(business_payload.get("name") or business_payload.get("business_name") or "Business").strip(),
+                selected.get("greeting_message"),
+            )
         if unique_supported:
             result["supported_languages"] = unique_supported
         if default_language:
@@ -1033,26 +1261,6 @@ class BackendClient:
             logger.warning("Failed to fetch external agent profile; using existing business defaults", agent_id=agent_id)
 
         return enriched
-
-    @retry(
-        reraise=True,
-        retry=retry_if_exception(_retryable),
-        wait=wait_exponential(multiplier=1, min=1, max=8),
-        stop=stop_after_attempt(3),
-        before_sleep=before_sleep_log(logger, "WARNING"),
-    )
-    async def _post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self._ensure_circuit()
-        try:
-            response = await self.client.post(url, headers=self._headers, json=payload, follow_redirects=True)
-            response.raise_for_status()
-            self._record_success()
-            return response.json()
-        except HTTPError:
-            self._record_failure()
-            logger.exception("Backend POST failed", url=url)
-            raise
-
     def _fallback_agent_config(self, agent_id: str | None = None) -> AgentConfig:
         db = self._load_dummy_db()
         agents = db.get("agents", {}) if isinstance(db, dict) else {}
@@ -1073,7 +1281,10 @@ class BackendClient:
         return {
             "agent_id": payload.get("id") or payload.get("agent_id") or "default",
             "business_name": payload.get("business_name") or "Local Home Services Bahrain",
-            "greeting": payload.get("greeting") or payload.get("greeting_message") or "Hello, how can I help you today?",
+            "greeting": self._sanitize_greeting(
+                str(payload.get("business_name") or "Local Home Services Bahrain"),
+                payload.get("greeting") or payload.get("greeting_message"),
+            ),
             "intake_questions": intake_questions,
             "language": payload.get("language") or language_settings.get("default_language") or "en",
             "multilingual_enabled": payload.get("multilingual_enabled", language_settings.get("enabled", True)),
@@ -1085,6 +1296,7 @@ class BackendClient:
             "language_voice_map": payload.get("language_voice_map") or language_settings.get("language_voice_map") or {},
             "selected_voice_id": payload.get("selected_voice_id"),
             "selected_language_id": payload.get("selected_language_id"),
+            "subscription_policy": payload.get("subscription_policy") or {},
             "fallback_phone": payload.get("fallback_phone") or transfer_settings.get("transfer_number"),
             "max_call_duration_minutes": payload.get("max_call_duration_minutes") or transfer_settings.get("max_duration_minutes") or 5,
             "coverage_country": payload.get("coverage_country") or "Bahrain",
@@ -1249,6 +1461,9 @@ class BackendClient:
 
         if self._is_business_catalog_endpoint():
             try:
+                if self._use_ai_business_route():
+                    logger.warning("No number-to-agent mapping found; AI business route requires explicit agent_id, using default mapping")
+                    return "default"
                 payload = await self._fetch_business_catalog_record()
                 value = payload.get("id")
                 return str(value) if value is not None else None
@@ -1399,7 +1614,185 @@ class BackendClient:
                 return service.model_dump()
         return None
 
+    async def _google_calendar_bundle(
+        self,
+        agent_id: str,
+    ) -> tuple[dict[str, Any], AgentConfig, str, str | None] | None:
+        try:
+            business_payload = await self._fetch_business_catalog_record(agent_id)
+            integration = self._find_connected_integration(business_payload, "google_calendar")
+            access_token, refresh_token = self._extract_integration_tokens(integration)
+            if not access_token:
+                return None
+            agent = await self.fetch_agent_config(agent_id)
+            return business_payload, agent, access_token, refresh_token
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to resolve Google Calendar integration bundle", agent_id=agent_id)
+            return None
+
+    async def _calendly_bundle(
+        self,
+        agent_id: str,
+    ) -> tuple[dict[str, Any], AgentConfig, str, str | None] | None:
+        try:
+            business_payload = await self._fetch_business_catalog_record(agent_id)
+            integration = self._find_connected_integration(business_payload, "calendly")
+            access_token, refresh_token = self._extract_integration_tokens(integration)
+            if not access_token:
+                return None
+            agent = await self.fetch_agent_config(agent_id)
+            return business_payload, agent, access_token, refresh_token
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to resolve Calendly integration bundle", agent_id=agent_id)
+            return None
+
+    @staticmethod
+    def _booking_cache_keys(payload: dict[str, Any]) -> list[str]:
+        keys: list[str] = []
+        for candidate in (
+            payload.get("booking_ref"),
+            payload.get("short_booking_id"),
+            payload.get("external_booking_id"),
+            payload.get("event_uri"),
+            payload.get("invitee_uri"),
+        ):
+            value = str(candidate or "").strip()
+            if value:
+                keys.append(value)
+        return keys
+
+    def _cache_booking_payload(self, payload: dict[str, Any]) -> None:
+        for key in self._booking_cache_keys(payload):
+            self._runtime_bookings[key] = payload
+
     async def book_service(self, agent_id: str, answers: dict[str, str]) -> dict[str, Any]:
+        google_bundle = await self._google_calendar_bundle(agent_id)
+        if google_bundle:
+            business_payload, agent, access_token, refresh_token = google_bundle
+            service_answer = (
+                answers.get("service_type")
+                or answers.get("service")
+                or answers.get("service_name")
+                or answers.get("q0")
+                or ""
+            )
+            location_answer = answers.get("location") or answers.get("q1") or ""
+            time_answer = answers.get("preferred_time") or answers.get("q2") or ""
+            date_answer = answers.get("preferred_date") or ""
+            customer_name = answers.get("customer_name") or ""
+            customer_phone = answers.get("customer_phone") or ""
+
+            matched = self._find_service_in_catalog(service_answer, agent)
+            if matched:
+                notes = "\n".join(
+                    f"{key}: {value}"
+                    for key, value in answers.items()
+                    if key not in {"service_type", "service", "service_name", "location", "preferred_date", "preferred_time", "customer_name", "customer_phone"}
+                    and value not in (None, "")
+                )
+                duration = self._estimate_service_duration_minutes(agent, matched.get("name", service_answer))
+                try:
+                    result = await self.google_workspace.create_booking_event(
+                        access_token=access_token,
+                        refresh_token=refresh_token,
+                        business_name=agent.business_name,
+                        service_name=matched.get("name") or service_answer,
+                        customer_name=customer_name,
+                        customer_phone=customer_phone,
+                        location=location_answer,
+                        preferred_date=date_answer,
+                        preferred_time=time_answer,
+                        timezone=str(business_payload.get("timezone") or "UTC"),
+                        duration_minutes=duration,
+                        notes=notes,
+                        metadata={"agent_id": str(agent_id)},
+                    )
+                    payload = {
+                        **result,
+                        "agent_id": agent_id,
+                        "location": location_answer,
+                        "preferred_date": date_answer,
+                        "preferred_time": time_answer,
+                        "customer_name": customer_name,
+                        "customer_phone": customer_phone,
+                        "answers": answers,
+                    }
+                    self._cache_booking_payload(payload)
+                    return payload
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Google Calendar booking failed; not falling back to synthetic local booking", agent_id=agent_id)
+                    return {
+                        "status": "error",
+                        "message": (
+                            "I couldn't finalize your booking in the connected calendar right now. "
+                            "Please try again shortly or let me connect you to a human agent."
+                        ),
+                        "provider": "google_calendar",
+                        "error_detail": str(exc),
+                    }
+
+        calendly_bundle = await self._calendly_bundle(agent_id)
+        if calendly_bundle:
+            business_payload, agent, access_token, refresh_token = calendly_bundle
+            service_answer = (
+                answers.get("service_type")
+                or answers.get("service")
+                or answers.get("service_name")
+                or answers.get("q0")
+                or ""
+            )
+            location_answer = answers.get("location") or answers.get("q1") or ""
+            time_answer = answers.get("preferred_time") or answers.get("q2") or ""
+            date_answer = answers.get("preferred_date") or ""
+            customer_name = answers.get("customer_name") or ""
+            customer_phone = answers.get("customer_phone") or ""
+            customer_email = answers.get("customer_email") or None
+            matched = self._find_service_in_catalog(service_answer, agent)
+            service_name = matched.get("name") if matched else service_answer
+            notes = "\n".join(
+                f"{key}: {value}"
+                for key, value in answers.items()
+                if key not in {"service_type", "service", "service_name", "location", "preferred_date", "preferred_time", "customer_name", "customer_phone", "customer_email"}
+                and value not in (None, "")
+            )
+            try:
+                result = await self.calendly.create_booking(
+                    access_token=access_token,
+                    refresh_token=refresh_token,
+                    service_name=service_name,
+                    customer_name=customer_name,
+                    customer_phone=customer_phone,
+                    customer_email=customer_email,
+                    preferred_date=date_answer,
+                    preferred_time=time_answer,
+                    location=location_answer,
+                    timezone=str(business_payload.get("timezone") or "UTC"),
+                    notes=notes,
+                )
+                payload = {
+                    **result,
+                    "agent_id": agent_id,
+                    "location": location_answer,
+                    "preferred_date": date_answer,
+                    "preferred_time": time_answer,
+                    "customer_name": customer_name,
+                    "customer_phone": customer_phone,
+                    "answers": answers,
+                }
+                self._cache_booking_payload(payload)
+                return payload
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Calendly booking failed; not falling back to synthetic local booking", agent_id=agent_id)
+                return {
+                    "status": "error",
+                    "message": (
+                        "I couldn't finalize your booking in the connected scheduling system right now. "
+                        "Please try again shortly or let me connect you to a human agent."
+                    ),
+                    "provider": "calendly",
+                    "error_detail": str(exc),
+                }
+
         if self._local_fallback_enabled():
             return self._book_local(agent_id, answers)
 
@@ -1424,7 +1817,7 @@ class BackendClient:
         date_answer = answers.get("preferred_date") or ""
 
         matched = self._find_service_in_catalog(service_answer, agent)
-        booking_ref = f"DUMMY-{int(time.time())}"
+        booking_ref = f"BOOK-{int(time.time())}"
 
         if not matched:
             return {
@@ -1499,6 +1892,68 @@ class BackendClient:
         if not normalized:
             raise BackendCommunicationError("booking_id is required")
 
+        cached = self._runtime_bookings.get(normalized)
+        if cached:
+            if agent_id and cached.get("provider") == "google_calendar":
+                google_bundle = await self._google_calendar_bundle(agent_id)
+                if google_bundle:
+                    _, _, access_token, refresh_token = google_bundle
+                    try:
+                        payload = await self.google_workspace.get_booking_event(
+                            access_token=access_token,
+                            refresh_token=refresh_token,
+                            booking_id=str(cached.get("external_booking_id") or normalized),
+                        )
+                        if payload:
+                            payload.update(
+                                {
+                                    "provider": "google_calendar",
+                                    "booking_ref": cached.get("booking_ref") or payload.get("booking_ref"),
+                                    "short_booking_id": cached.get("short_booking_id") or payload.get("short_booking_id"),
+                                }
+                            )
+                            self._cache_booking_payload(payload)
+                            return payload
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Google Calendar track booking failed; using cached payload", booking_id=normalized, agent_id=agent_id)
+            if agent_id and cached.get("provider") == "calendly" and cached.get("external_booking_id"):
+                calendly_bundle = await self._calendly_bundle(agent_id)
+                if calendly_bundle:
+                    _, _, access_token, refresh_token = calendly_bundle
+                    try:
+                        payload = await self.calendly.get_booking(
+                            access_token=access_token,
+                            refresh_token=refresh_token,
+                            event_uuid=str(cached.get("external_booking_id")),
+                            booking_ref=str(cached.get("booking_ref") or ""),
+                            short_booking_id=str(cached.get("short_booking_id") or ""),
+                            invitee_uri=str(cached.get("invitee_uri") or "") or None,
+                        )
+                        payload.update({"agent_id": agent_id})
+                        self._cache_booking_payload(payload)
+                        return payload
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Calendly track booking failed; using cached payload", booking_id=normalized, agent_id=agent_id)
+            return cached
+
+        if agent_id:
+            google_bundle = await self._google_calendar_bundle(agent_id)
+            if google_bundle:
+                _, _, access_token, refresh_token = google_bundle
+                try:
+                    payload = await self.google_workspace.get_booking_event(
+                        access_token=access_token,
+                        refresh_token=refresh_token,
+                        booking_id=normalized,
+                    )
+                    if payload:
+                        return payload
+                except Exception:  # noqa: BLE001
+                    logger.warning("Google Calendar track booking failed; falling back", booking_id=normalized, agent_id=agent_id)
+            calendly_bundle = await self._calendly_bundle(agent_id)
+            if calendly_bundle:
+                logger.warning("Calendly booking lookup needs a cached booking reference; falling back", booking_id=normalized, agent_id=agent_id)
+
         if self._local_fallback_enabled():
             return self._track_local(normalized)
 
@@ -1511,6 +1966,165 @@ class BackendClient:
             logger.warning("Remote track booking failed; using local fallback", booking_id=normalized)
 
         return self._track_local(normalized)
+
+    async def modify_booking(
+        self,
+        *,
+        booking_id: str,
+        agent_id: str,
+        preferred_date: str | None = None,
+        preferred_time: str | None = None,
+        location: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        normalized = booking_id.strip().upper()
+        if not normalized:
+            raise BackendCommunicationError("booking_id is required")
+        google_bundle = await self._google_calendar_bundle(agent_id)
+        if google_bundle:
+            business_payload, agent, access_token, refresh_token = google_bundle
+            if not self._allows_booking_modification(agent):
+                return {
+                    "status": "policy_restricted",
+                    "booking_ref": normalized,
+                    "message": "This business does not currently allow booking modifications through the AI assistant.",
+                }
+            try:
+                result = await self.google_workspace.update_booking_event(
+                    access_token=access_token,
+                    refresh_token=refresh_token,
+                    booking_id=normalized,
+                    preferred_date=preferred_date,
+                    preferred_time=preferred_time,
+                    location=location,
+                    notes=notes,
+                    timezone=str(business_payload.get("timezone") or "UTC"),
+                )
+                if result.get("status") == "updated":
+                    self._cache_booking_payload(result)
+                return result
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Booking modification failed")
+                return {
+                    "status": "error",
+                    "booking_ref": normalized,
+                    "message": f"Booking modification failed: {exc}",
+                }
+
+        calendly_bundle = await self._calendly_bundle(agent_id)
+        if calendly_bundle:
+            _, agent, _, _ = calendly_bundle
+            if not self._allows_booking_modification(agent):
+                return {
+                    "status": "policy_restricted",
+                    "booking_ref": normalized,
+                    "message": "This business does not currently allow booking modifications through the AI assistant.",
+                }
+            cached = self._runtime_bookings.get(normalized, {})
+            reschedule_url = str(cached.get("reschedule_url") or "").strip()
+            if reschedule_url:
+                return {
+                    "status": "unsupported",
+                    "booking_ref": normalized,
+                    "message": (
+                        "Calendly does not support rescheduling through the API for this booking. "
+                        f"Use this reschedule link instead: {reschedule_url}"
+                    ),
+                    "reschedule_url": reschedule_url,
+                    "provider": "calendly",
+                }
+            return {
+                "status": "unsupported",
+                "booking_ref": normalized,
+                "message": "Booking modification is not configured for this Calendly booking.",
+                "provider": "calendly",
+            }
+
+        return {
+            "status": "unsupported",
+            "booking_ref": normalized,
+            "message": "Booking modification is not configured for this business.",
+        }
+
+    async def cancel_booking(
+        self,
+        *,
+        booking_id: str,
+        agent_id: str,
+    ) -> dict[str, Any]:
+        normalized = booking_id.strip().upper()
+        if not normalized:
+            raise BackendCommunicationError("booking_id is required")
+        google_bundle = await self._google_calendar_bundle(agent_id)
+        if google_bundle:
+            _, agent, access_token, refresh_token = google_bundle
+            if not self._allows_booking_cancellation(agent):
+                return {
+                    "status": "policy_restricted",
+                    "booking_ref": normalized,
+                    "message": "This business does not currently allow booking cancellations through the AI assistant.",
+                }
+            try:
+                result = await self.google_workspace.cancel_booking_event(
+                    access_token=access_token,
+                    refresh_token=refresh_token,
+                    booking_id=normalized,
+                )
+                for key in filter(None, [result.get("booking_ref"), result.get("external_booking_id")]):
+                    cached = dict(self._runtime_bookings.get(str(key), {}))
+                    cached.update(result)
+                    self._runtime_bookings[str(key)] = cached
+                return result
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Booking cancellation failed")
+                return {
+                    "status": "error",
+                    "booking_ref": normalized,
+                    "message": f"Booking cancellation failed: {exc}",
+                }
+
+        calendly_bundle = await self._calendly_bundle(agent_id)
+        if calendly_bundle:
+            _, agent, access_token, refresh_token = calendly_bundle
+            if not self._allows_booking_cancellation(agent):
+                return {
+                    "status": "policy_restricted",
+                    "booking_ref": normalized,
+                    "message": "This business does not currently allow booking cancellations through the AI assistant.",
+                }
+            cached = dict(self._runtime_bookings.get(normalized, {}))
+            event_uuid = str(cached.get("external_booking_id") or "").strip()
+            if not event_uuid:
+                return {
+                    "status": "missing_id",
+                    "booking_ref": normalized,
+                    "message": "I need the original Calendly booking reference to cancel this booking.",
+                    "provider": "calendly",
+                }
+            try:
+                result = await self.calendly.cancel_booking(
+                    access_token=access_token,
+                    refresh_token=refresh_token,
+                    event_uuid=event_uuid,
+                    booking_ref=str(cached.get("booking_ref") or normalized),
+                )
+                cached.update(result)
+                self._cache_booking_payload(cached)
+                return cached
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Calendly booking cancellation failed")
+                return {
+                    "status": "error",
+                    "booking_ref": normalized,
+                    "message": f"Booking cancellation failed: {exc}",
+                    "provider": "calendly",
+                }
+
+        return {
+            "status": "unsupported",
+            "booking_ref": normalized,
+            "message": "Booking cancellation is not configured for this business.",
+        }
 
     def _track_local(self, booking_id: str) -> dict[str, Any]:
         if booking_id in self._runtime_bookings:

@@ -39,6 +39,10 @@ def get_backend_client(
         routing_store=getattr(request.app.state, "routing_store", None),
         ai_service_jwt_secret=settings.ai_service_jwt_secret,
         ai_service_issuer=settings.ai_service_issuer,
+        google_client_id=settings.google_client_id,
+        google_client_secret=settings.google_client_secret,
+        calendly_client_id=settings.calendly_client_id,
+        calendly_client_secret=settings.calendly_client_secret,
     )
 
 
@@ -98,6 +102,10 @@ def get_conversation_engine(request: Request) -> ConversationEngine:
         routing_store=getattr(request.app.state, "routing_store", None),
         ai_service_jwt_secret=settings.ai_service_jwt_secret,
         ai_service_issuer=settings.ai_service_issuer,
+        google_client_id=settings.google_client_id,
+        google_client_secret=settings.google_client_secret,
+        calendly_client_id=settings.calendly_client_id,
+        calendly_client_secret=settings.calendly_client_secret,
     )
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(

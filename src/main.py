@@ -99,9 +99,13 @@ async def lifespan(app: FastAPI):
         api_key=settings.backend_api_key,
         local_test_mode=settings.local_test_mode,
         routing_store=routing_store,
-        ai_service_jwt_secret=settings.ai_service_jwt_secret,
-        ai_service_issuer=settings.ai_service_issuer,
-    )
+            ai_service_jwt_secret=settings.ai_service_jwt_secret,
+            ai_service_issuer=settings.ai_service_issuer,
+            google_client_id=settings.google_client_id,
+            google_client_secret=settings.google_client_secret,
+            calendly_client_id=settings.calendly_client_id,
+            calendly_client_secret=settings.calendly_client_secret,
+        )
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(
         client=http_client,

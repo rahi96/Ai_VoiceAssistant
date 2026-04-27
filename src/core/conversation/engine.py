@@ -140,6 +140,33 @@ class ConversationEngine:
         self._recent_turn_events: deque[float] = deque(maxlen=4000)
         self._recent_error_events: deque[float] = deque(maxlen=1000)
 
+    @staticmethod
+    def _subscription_block_response(agent_config: Any) -> dict[str, str | None]:
+        policy = getattr(agent_config, "subscription_policy", None)
+        denial_reason = ""
+        if isinstance(policy, dict):
+            denial_reason = str(policy.get("denial_reason") or "")
+        elif policy is not None:
+            denial_reason = getattr(policy, "denial_reason", "") or ""
+        text = "This service is currently unavailable because the business subscription is inactive."
+        if denial_reason:
+            text = f"{text} {denial_reason}".strip()
+        text = f"{text} Please contact support or the business owner to reactivate service."
+        return {
+            "action": "hangup",
+            "text_to_speak": text,
+            "transfer_number": None,
+        }
+
+    @staticmethod
+    def _subscription_access_granted(agent_config: Any) -> bool:
+        policy = getattr(agent_config, "subscription_policy", None)
+        if policy is None:
+            return True
+        if isinstance(policy, dict):
+            return bool(policy.get("access_granted", True))
+        return bool(getattr(policy, "access_granted", True))
+
     async def has_session(self, call_id: str) -> bool:
         return (await self.sessions.get(call_id)) is not None
 
@@ -154,6 +181,42 @@ class ConversationEngine:
         """Create a new call session and return the greeting."""
         agent_config = await self.backend_client.fetch_agent_config(agent_id)
         preferred_language = agent_config.default_greeting_language or agent_config.language or "en"
+        if not self._subscription_access_granted(agent_config):
+            blocked_action = self._subscription_block_response(agent_config)
+            audio_url = ""
+            try:
+                voice_id = agent_config.language_voice_map.get(preferred_language.lower(), None)
+                audio_url = await self.tts_client.synthesize_text(blocked_action["text_to_speak"], voice_id=voice_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("Subscription-block TTS failed", call_id=call_id)
+
+            session = CallSession(
+                call_id=call_id,
+                agent_config=agent_config,
+                agent_id=agent_config.agent_id,
+                is_test=is_test,
+                preferred_language=preferred_language.lower(),
+                system_prompt="",
+            )
+            session.state["subscription_blocked"] = True
+            session.state["customer_details"] = {
+                "phone_number": caller_number or "",
+                "language": preferred_language.lower(),
+            }
+            session.state["call_context"] = {
+                "called_number": called_number or "",
+            }
+            session.add_message("assistant", blocked_action["text_to_speak"])
+            await self.sessions.save(session)
+            self.call_store.start_call(
+                call_id=call_id,
+                agent_id=agent_config.agent_id,
+                caller_number=caller_number or "",
+                called_number=called_number or "",
+                is_test=is_test,
+            )
+            logger.bind(call_id=call_id).warning("Session blocked by subscription policy", agent_id=agent_config.agent_id)
+            return {"text": blocked_action["text_to_speak"], "audio_url": audio_url, "action": "hangup"}
 
         # Build the system prompt once from agent config
         system_prompt = prompts.build_system_prompt(agent_config)
@@ -209,6 +272,9 @@ class ConversationEngine:
         await self._refresh_session_context_if_stale(session)
 
         text = (transcribed_text or "").strip()
+
+        if session.state.get("subscription_blocked"):
+            return self._subscription_block_response(session.agent_config)
 
         # Record user turn
         session.add_message("user", text)
@@ -372,6 +438,11 @@ class ConversationEngine:
             order_or_booking.setdefault("interaction_type", "booking")
             order_or_booking["preferred_date"] = extracted_date
 
+        extracted_guest_count = self._extract_guest_count(text, last_assistant_message)
+        if extracted_guest_count is not None:
+            order_or_booking.setdefault("interaction_type", "booking")
+            order_or_booking["guest_count"] = extracted_guest_count
+
         matched_service = self._match_service_type(session, text)
         if matched_service:
             order_or_booking.setdefault("interaction_type", "booking")
@@ -463,7 +534,8 @@ class ConversationEngine:
             for token in {
                 "today", "tomorrow", "april", "may", "june", "july", "august",
                 "september", "october", "november", "december", "january",
-                "february", "march",
+                "february", "march", "monday", "tuesday", "wednesday", "thursday",
+                "friday", "saturday", "sunday",
             }
         )
         has_day_number = bool(re.search(r"\b\d{1,2}(st|nd|rd|th)?\b", text, re.IGNORECASE))
@@ -478,6 +550,38 @@ class ConversationEngine:
             return None
 
         return text.strip(" .")
+
+    @staticmethod
+    def _extract_guest_count(text: str, last_assistant_message: str) -> int | None:
+        lowered = text.lower()
+        if not (
+            any(token in lowered for token in {"guest", "people", "persons", "person", "pax"})
+            or any(token in last_assistant_message for token in {"how many guests", "how many people", "how many attendees"})
+        ):
+            return None
+
+        digit_match = re.search(r"\b(\d{1,3})\b", text)
+        if digit_match:
+            return int(digit_match.group(1))
+
+        word_to_number = {
+            "one": 1,
+            "two": 2,
+            "three": 3,
+            "four": 4,
+            "five": 5,
+            "six": 6,
+            "seven": 7,
+            "eight": 8,
+            "nine": 9,
+            "ten": 10,
+            "eleven": 11,
+            "twelve": 12,
+        }
+        for word, value in word_to_number.items():
+            if re.search(rf"\b{word}\b", lowered):
+                return value
+        return None
 
     @staticmethod
     def _normalize_text(value: str) -> str:
@@ -681,6 +785,10 @@ class ConversationEngine:
         if not text:
             return None
 
+        booking_reference_response = self._try_recent_booking_reference_response(session, user_text)
+        if booking_reference_response is not None:
+            return booking_reference_response
+
         if self._booking_flow_in_progress(session, user_text):
             return None
 
@@ -742,6 +850,29 @@ class ConversationEngine:
         return {
             "action": "speak",
             "text_to_speak": answer,
+            "transfer_number": None,
+        }
+
+    def _try_recent_booking_reference_response(
+        self,
+        session: CallSession,
+        user_text: str,
+    ) -> dict[str, str | None] | None:
+        text = user_text.lower().strip()
+        if not text:
+            return None
+        if not any(token in text for token in {"booking id", "booking reference", "reference number", "reference id", "booking number"}):
+            return None
+        booking_ref = session.state.get("last_booking_ref")
+        short_id = session.state.get("last_short_id")
+        if not booking_ref:
+            return None
+        message = f"Your booking reference is {booking_ref}."
+        if short_id and short_id != booking_ref:
+            message += f" The short booking ID is {short_id}."
+        return {
+            "action": "speak",
+            "text_to_speak": message,
             "transfer_number": None,
         }
 
@@ -962,12 +1093,16 @@ class ConversationEngine:
             })
 
         try:
-            follow_up = await self.llm_client.continue_after_tool(
-                system_prompt=system_prompt,
-                conversation_history=session.conversation_history[:-len(tool_results) - 1],
-                tool_call_message=assistant_msg,
-                tool_results=tool_results,
-            )
+            deterministic_follow_up = self._build_deterministic_tool_follow_up(tool_results)
+            if deterministic_follow_up is not None:
+                follow_up = deterministic_follow_up
+            else:
+                follow_up = await self.llm_client.continue_after_tool(
+                    system_prompt=system_prompt,
+                    conversation_history=session.conversation_history[:-len(tool_results) - 1],
+                    tool_call_message=assistant_msg,
+                    tool_results=tool_results,
+                )
         except Exception:
             logger.warning("Failed to get follow-up after tools, using default")
             messages = []
@@ -982,6 +1117,49 @@ class ConversationEngine:
             "text_to_speak": follow_up,
             "transfer_number": transfer_number,
         }
+
+    def _build_deterministic_tool_follow_up(self, tool_results: list[dict[str, Any]]) -> str | None:
+        if not tool_results:
+            return None
+
+        output = tool_results[-1].get("output", {}) or {}
+        status = str(output.get("status") or "").lower()
+
+        if status == "confirmed":
+            service = output.get("service") or output.get("service_name") or "your booking"
+            booking_ref = output.get("booking_ref") or ""
+            short_id = output.get("short_booking_id") or ""
+            date = output.get("date") or output.get("preferred_date") or ""
+            time = output.get("time") or output.get("preferred_time") or ""
+            location = output.get("location") or ""
+            detail_bits = []
+            if date:
+                detail_bits.append(f"on {date}")
+            if time:
+                detail_bits.append(f"at {time}")
+            if location:
+                detail_bits.append(f"in {location}")
+            detail_text = f" {' '.join(detail_bits)}" if detail_bits else ""
+            message = f"Your {service} booking is confirmed{detail_text}."
+            if booking_ref:
+                message += f" Your booking reference is {booking_ref}."
+            if short_id and short_id != booking_ref:
+                message += f" The short booking ID is {short_id}."
+            return message
+
+        if status == "out_of_coverage":
+            return output.get("message") or "That location appears to be outside our service area."
+
+        if status in {"scheduled", "created", "updated", "cancelled", "not_found", "unsupported", "policy_restricted", "missing_id", "error"}:
+            return output.get("message") or None
+
+        if status == "transferring":
+            return output.get("message") or "I am transferring you to a human agent now."
+
+        if status == "ended":
+            return output.get("farewell_message") or "Thank you for calling. Goodbye."
+
+        return None
 
     async def end_call(self, call_id: str) -> None:
         session = await self.sessions.get(call_id)

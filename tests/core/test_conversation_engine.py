@@ -10,9 +10,9 @@ class _Backend:
         self.business_name = "Bahrain HomeCare Group"
         self.greeting = "Hello, this is Bahrain HomeCare Group. How can I help you today?"
         self._bookings: dict[str, dict[str, str]] = {
-            "DUMMY-10001": {
+            "BOOK-10001": {
                 "status": "scheduled",
-                "booking_ref": "DUMMY-10001",
+                "booking_ref": "BOOK-10001",
                 "message": "Technician is scheduled for this booking.",
                 "service_name": "AC Repair and Maintenance",
                 "location": "Manama",
@@ -92,7 +92,7 @@ class _Backend:
 
     async def book_service(self, agent_id: str, answers: dict) -> dict:
         self._booking_counter += 1
-        ref = f"DUMMY-{self._booking_counter}"
+        ref = f"BOOK-{self._booking_counter}"
         short_id = str(self._booking_counter)
         self.last_booking = {**answers, "ref": ref}
         self._bookings[ref] = {
@@ -107,11 +107,9 @@ class _Backend:
         return self._bookings[ref]
 
     async def track_booking(self, booking_id: str, agent_id: str | None = None):
-        # Try lookup
         result = self._bookings.get(booking_id)
         if result:
             return result
-        # Search by short ID suffix
         for key, val in self._bookings.items():
             if key.endswith(booking_id):
                 return val
@@ -127,6 +125,60 @@ class _Backend:
             "detail": "Call event processed successfully.",
             "external_call_id": payload.get("call_id"),
             "status": "completed",
+        }
+
+
+class _ExpiredTrialBackend(_Backend):
+    async def fetch_agent_config(self, agent_id=None):
+        config = await super().fetch_agent_config(agent_id)
+        return config.model_copy(
+            update={
+                "subscription_policy": {
+                    "active": False,
+                    "status": "inactive",
+                    "is_trial": True,
+                    "allow_overage": False,
+                    "access_granted": False,
+                    "trial_expires_at": "2026-04-01T00:00:00+00:00",
+                    "denial_reason": "Trial expired.",
+                    "features": [],
+                }
+            }
+        )
+
+
+class _OverageBackend(_Backend):
+    async def fetch_agent_config(self, agent_id=None):
+        config = await super().fetch_agent_config(agent_id)
+        return config.model_copy(
+            update={
+                "subscription_policy": {
+                    "active": False,
+                    "status": "overage",
+                    "is_trial": False,
+                    "allow_overage": True,
+                    "access_granted": True,
+                    "denial_reason": "",
+                    "features": [],
+                }
+            }
+        )
+
+
+class _BrokenBookingBackend(_Backend):
+    async def book_service(self, agent_id: str, answers: dict) -> dict:
+        self.last_booking = {**answers, "ref": ""}
+        return {
+            "status": "confirmed",
+            "booking_ref": "",
+            "short_booking_id": "",
+            "message": (
+                "I couldn't finalize your booking in the connected scheduling system right now. "
+                "Please try again shortly or let me connect you to a human agent."
+            ),
+            "service_name": answers.get("service_type", ""),
+            "location": answers.get("location", ""),
+            "preferred_time": answers.get("preferred_time", ""),
         }
 
 
@@ -195,15 +247,15 @@ class _LLM:
             booking_id = ""
             match = re.search(r"(\d{4,})", text)
             if match:
-                booking_id = f"DUMMY-{match.group(1)}"
+                booking_id = f"BOOK-{match.group(1)}"
             return {
                 "response_text": "",
                 "tool_calls": [{
                     "id": f"call_{self.call_count}",
                     "name": "track_booking",
-                    "arguments": {"booking_id": booking_id or "DUMMY-10001"},
+                    "arguments": {"booking_id": booking_id or "BOOK-10001"},
                 }],
-                "raw_message": _FakeRawMessage("track_booking", {"booking_id": booking_id or "DUMMY-10001"}),
+                "raw_message": _FakeRawMessage("track_booking", {"booking_id": booking_id or "BOOK-10001"}),
             }
 
         # End call
@@ -320,6 +372,21 @@ def _make_engine() -> tuple[ConversationEngine, _Backend, _LLM]:
     return engine, backend, llm
 
 
+def _make_engine_with_backend(backend: _Backend) -> tuple[ConversationEngine, _Backend, _LLM]:
+    llm = _LLM()
+    tts = _TTS()
+    session_mgr = CallSessionManager()
+    engine = ConversationEngine(
+        backend_client=backend,
+        llm_client=llm,
+        tts_client=tts,
+        environment="test",
+        session_manager=session_mgr,
+        context_refresh_ttl_seconds=60,
+    )
+    return engine, backend, llm
+
+
 # ── Test: start session returns greeting ──────────────────────────
 
 def test_start_session_returns_greeting():
@@ -410,7 +477,7 @@ def test_booking_flow():
     # LLM should have called submit_booking, engine should have result
     assert result["text_to_speak"]
     assert backend.last_booking is not None
-    assert "DUMMY-" in result["text_to_speak"]
+    assert "BOOK-" in result["text_to_speak"]
 
 
 # ── Test: track booking ──────────────────────────────────────────
@@ -423,7 +490,33 @@ def test_track_booking():
         "Can I track my booking 10001?",
     ))
     assert result["text_to_speak"]
-    assert "scheduled" in result["text_to_speak"].lower() or "DUMMY" in result["text_to_speak"]
+    assert "scheduled" in result["text_to_speak"].lower() or "BOOK" in result["text_to_speak"]
+
+
+def test_recent_booking_reference_is_returned_deterministically():
+    engine, _, _ = _make_engine()
+    asyncio.run(engine.start_session("call-004b"))
+    asyncio.run(engine.process_user_input("call-004b", "I want to book cleaning in Manama"))
+
+    result = asyncio.run(engine.process_user_input("call-004b", "Please tell me my booking reference"))
+
+    assert result["action"] == "speak"
+    assert "booking reference is BOOK-" in result["text_to_speak"]
+
+
+def test_booking_without_reference_is_not_confirmed():
+    backend = _BrokenBookingBackend()
+    engine, _, _ = _make_engine_with_backend(backend)
+    asyncio.run(engine.start_session("call-004c"))
+
+    result = asyncio.run(engine.process_user_input("call-004c", "I want to book cleaning in Manama"))
+    session = asyncio.run(engine.sessions.get("call-004c"))
+
+    assert "couldn't finalize your booking" in result["text_to_speak"].lower()
+    assert session is not None
+    assert session.state.get("booking_completed") is False
+    assert (session.state.get("order_or_booking") or {}).get("status") == "error"
+    assert not (session.state.get("order_or_booking") or {}).get("booking_ref")
 
 
 # ── Test: farewell triggers hangup ───────────────────────────────
@@ -532,3 +625,22 @@ def test_session_context_refreshes_after_ttl():
     assert refreshed is not None
     assert refreshed.agent_config.business_name == "Urban Glow Salon"
     assert "Urban Glow Salon" in refreshed.system_prompt
+
+
+def test_start_session_blocks_when_subscription_inactive():
+    engine = ConversationEngine(_ExpiredTrialBackend(), _LLM(), _TTS())
+
+    result = asyncio.run(engine.start_session("call-subscription-blocked"))
+
+    assert result["action"] == "hangup"
+    assert "subscription is inactive" in result["text"].lower()
+
+
+def test_process_user_input_stays_allowed_when_overage_enabled():
+    engine = ConversationEngine(_OverageBackend(), _LLM(), _TTS())
+
+    asyncio.run(engine.start_session("call-overage"))
+    result = asyncio.run(engine.process_user_input("call-overage", "What services do you offer?"))
+
+    assert result["action"] == "speak"
+    assert result["text_to_speak"]

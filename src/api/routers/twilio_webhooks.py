@@ -116,6 +116,21 @@ async def incoming_call(
                 caller_number=From,
                 called_number=To,
             )
+            if greeting.get("action") == "hangup":
+                play_url = await _build_play_url(
+                    text=greeting["text"],
+                    call_id=call_id,
+                    settings=settings,
+                    engine=engine,
+                    elevenlabs_client=elevenlabs_client,
+                )
+                await engine.end_call(call_id)
+                twiml = twilio_client.build_action_twiml(
+                    action={"action": "hangup", "text_to_speak": greeting["text"], "transfer_number": None},
+                    action_url=action_url,
+                    play_url=play_url,
+                )
+                return Response(content=twiml, media_type=TWIML_CONTENT_TYPE)
 
             if not speech_text:
                 play_url = await _build_play_url(

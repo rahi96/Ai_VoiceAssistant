@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     backend_api_key: str = Field(default="dev-backend-key", alias="BACKEND_API_KEY")
     ai_service_jwt_secret: str | None = Field(default=None, alias="AI_SERVICE_JWT_SECRET")
     ai_service_issuer: str | None = Field(default=None, alias="AI_SERVICE_ISSUER")
+    google_client_id: str | None = Field(default=None, alias="CLIENT_ID")
+    google_client_secret: str | None = Field(default=None, alias="CLIENT_SECRET")
+    calendly_client_id: str | None = Field(default=None, alias="CALENDLY_CLIENT_ID")
+    calendly_client_secret: str | None = Field(default=None, alias="CALENDLY_CLIENT_SECRET")
 
     openai_api_key: str = Field(default="dev-openai-key", alias="OPENAI_API_KEY")
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
