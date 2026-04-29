@@ -814,6 +814,8 @@ class BackendClient:
         description = str(payload.get("description") or "").strip()
         address = str(payload.get("address") or "").strip()
         timezone = str(payload.get("timezone") or "").strip()
+        agent_payload = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
+        agent_voice = payload.get("agent_voice") if isinstance(payload.get("agent_voice"), dict) else {}
         services = self._normalize_business_services(payload.get("services") or [])
         faqs = self._normalize_business_faqs(payload.get("faqs") or [])
         additional_info = [
@@ -830,7 +832,47 @@ class BackendClient:
         if payload.get("business_email"):
             additional_info.append(f"Contact email: {payload['business_email']}")
 
-        greeting = self._sanitize_greeting(business_name, None)
+        supported_languages: list[str] = []
+        default_language: str | None = None
+        for item in payload.get("languages") or []:
+            if isinstance(item, str):
+                code = self._normalize_language_code(item)
+                if code:
+                    supported_languages.append(code)
+                continue
+            if not isinstance(item, dict):
+                continue
+            code = self._normalize_language_code(
+                item.get("name")
+                or item.get("language")
+                or item.get("language_code")
+                or item.get("code")
+            )
+            if code:
+                supported_languages.append(code)
+                if item.get("is_default"):
+                    default_language = code
+        supported_languages = [code for code in dict.fromkeys(supported_languages) if code]
+        if not default_language:
+            default_language = supported_languages[0] if supported_languages else "en"
+        if not supported_languages:
+            supported_languages = [default_language]
+
+        selected_voice_external_id = str(
+            agent_voice.get("elevenlabs_voice_id")
+            or agent_voice.get("voice_id")
+            or ""
+        ).strip()
+        language_voice_map: dict[str, str] = {}
+        if selected_voice_external_id:
+            # AI-business payload usually exposes one active voice; apply it to supported languages.
+            for code in supported_languages:
+                language_voice_map[code] = selected_voice_external_id
+
+        greeting = self._sanitize_greeting(
+            business_name,
+            agent_payload.get("greeting_message"),
+        )
         return {
             "agent_id": str(payload.get("id") or payload.get("agent_id") or "default"),
             "business_name": business_name,
@@ -838,11 +880,12 @@ class BackendClient:
             "greeting": greeting,
             "subscription_policy": self._normalize_subscription_policy(payload),
             "intake_questions": self._default_questions_for_business(business_type),
-            "language": "en",
-            "multilingual_enabled": True,
-            "supported_languages": ["en", "ar", "hi", "fr", "es"],
-            "default_greeting_language": "en",
-            "language_voice_map": {},
+            "language": default_language,
+            "multilingual_enabled": bool(agent_payload.get("multilingual_enabled", len(supported_languages) > 1)),
+            "supported_languages": supported_languages,
+            "default_greeting_language": default_language,
+            "language_voice_map": language_voice_map,
+            "selected_voice_id": agent_voice.get("id"),
             "fallback_phone": None,
             "max_call_duration_minutes": 15,
             "coverage_country": "",
@@ -1098,10 +1141,14 @@ class BackendClient:
             if not self._matches_business_context(raw_item, agent_id=agent_id, business_payload=business_payload):
                 continue
 
+            nested_voice = raw_item.get("voice") if isinstance(raw_item.get("voice"), dict) else {}
+            raw_voice_value = raw_item.get("voice")
             voice_id = str(
                 raw_item.get("voice_id")
                 or raw_item.get("elevenlabs_voice_id")
-                or raw_item.get("voice")
+                or nested_voice.get("voice_id")
+                or nested_voice.get("elevenlabs_voice_id")
+                or (raw_voice_value if isinstance(raw_voice_value, str) else "")
                 or ""
             ).strip()
             if not voice_id:
@@ -1112,6 +1159,10 @@ class BackendClient:
                 or raw_item.get("code")
                 or raw_item.get("language")
                 or raw_item.get("name")
+                or nested_voice.get("language_code")
+                or nested_voice.get("code")
+                or nested_voice.get("language")
+                or nested_voice.get("name")
             )
             if not code:
                 code = "en"

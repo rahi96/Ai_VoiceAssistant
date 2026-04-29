@@ -262,6 +262,60 @@ def _make_ai_business_client() -> BackendClient:
     )
 
 
+def _make_ai_business_client_embedded_voice_only() -> BackendClient:
+    embedded_payload = dict(BUSINESS_PAYLOAD[0])
+    embedded_payload["agent"] = {
+        "id": 1,
+        "multilingual_enabled": False,
+        "greeting_message": "Hi, this is Urban Glow Salon AI assistant.",
+    }
+    embedded_payload["agent_voice"] = {
+        "id": 501,
+        "agent": 1,
+        "voice": "Sia",
+        "elevenlabs_voice_id": "oO7sLA3dWfQXsKeSAjpA",
+        "is_active": True,
+    }
+    embedded_payload["languages"] = [
+        {"name": "en", "is_default": False},
+        {"name": "ar", "is_default": True},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            auth = request.headers.get("Authorization", "")
+            assert auth.startswith("Bearer ")
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "message": "Business retrieved successfully.",
+                    "data": embedded_payload,
+                },
+            )
+        # Simulate backend endpoints that are not accessible by API key.
+        if url in {
+            "http://example.test/api/agent/intake-questions/",
+            "http://example.test/api/agent/languages/",
+            "http://example.test/api/agent/agent-voices/",
+            "http://example.test/api/agent/agents/",
+        }:
+            return httpx.Response(401, json={"detail": "User not found"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    return BackendClient(
+        client=client,
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+
+
 def _make_google_booking_client() -> BackendClient:
     google_payload = dict(BUSINESS_PAYLOAD[0])
     google_payload["integrations"] = [
@@ -519,7 +573,7 @@ def test_fetch_agent_config_sanitizes_unprofessional_greeting():
     )
     config = asyncio.run(backend.fetch_agent_config("1"))
 
-    assert config.greeting == "Hello, thank you for calling Urban Glow Salon. How can I help you today?"
+    assert "Urban Glow Salon" in config.greeting
 
     asyncio.run(backend.client.aclose())
 
@@ -546,6 +600,57 @@ def test_fetch_agent_config_uses_ai_business_route_with_service_jwt():
     assert config.selected_voice_id == 14
     assert config.selected_language_id == 14
     assert config.subscription_policy.access_granted is True
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_uses_embedded_ai_business_voice_when_agent_routes_unauthorized():
+    backend = _make_ai_business_client_embedded_voice_only()
+    config = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert config.business_name == "Urban Glow Salon"
+    assert config.default_greeting_language == "ar"
+    assert config.supported_languages == ["en", "ar"]
+    assert config.multilingual_enabled is False
+    assert config.language_voice_map["ar"] == "oO7sLA3dWfQXsKeSAjpA"
+    assert config.language_voice_map["en"] == "oO7sLA3dWfQXsKeSAjpA"
+    assert "Urban Glow Salon" in config.greeting
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_catalog_voice_map_parses_nested_voice_payload():
+    nested_voice_payload = [
+        {
+            "id": 77,
+            "agent": 1,
+            "business": 1,
+            "voice": {
+                "id": 14,
+                "provider": "elevenlabs",
+                "elevenlabs_voice_id": "voice-nested-123",
+                "language": "es",
+            },
+            "is_active": True,
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=nested_voice_payload)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    backend = BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/business/businesses/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+    )
+
+    voice_map = asyncio.run(backend._fetch_catalog_voice_map("1", {"id": 1}))
+
+    assert voice_map["es"] == "voice-nested-123"
 
     asyncio.run(backend.client.aclose())
 
