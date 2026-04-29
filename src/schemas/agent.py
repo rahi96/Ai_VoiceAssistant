@@ -204,13 +204,13 @@ class AgentCallReportResponse(BaseModel):
 
 
 class AgentTestVoiceStartRequest(BaseModel):
-    agent_id: str | None = None
+    agent_id: str = Field(..., min_length=1)
 
 
 class AgentTestVoiceTurnRequest(BaseModel):
     session_id: str
     text: str = Field(..., min_length=1)
-    agent_id: str | None = None
+    agent_id: str = Field(..., min_length=1)
 
 
 class AgentTestVoiceResponse(BaseModel):

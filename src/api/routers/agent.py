@@ -482,13 +482,13 @@ async def release_phone_number(
 
 
 class TestStartRequest(BaseModel):
-    agent_id: str | None = None
+    agent_id: str
 
 
 class TestTurnRequest(BaseModel):
     session_id: str
     text: str
-    agent_id: str | None = None
+    agent_id: str
 
 
 class TestResponse(BaseModel):
@@ -621,7 +621,7 @@ async def test_voice_turn(
 @router.post("/test-voice/audio-turn", response_model=AgentTestVoiceResponse)
 async def test_voice_audio_turn(
     session_id: str = Form(...),
-    agent_id: str | None = Form(default=None),
+    agent_id: str = Form(...),
     audio_file: UploadFile = File(...),
     engine: ConversationEngine = Depends(get_conversation_engine),
     llm_client: OpenAIClient = Depends(get_llm_client),
