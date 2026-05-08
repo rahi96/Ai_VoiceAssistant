@@ -29,6 +29,15 @@ class BackendClient:
     _runtime_phone_routing: dict[str, str] = {}
     _runtime_agent_numbers: dict[str, dict[str, str]] = {}
     _runtime_forwarding_numbers: dict[str, str] = {}
+    _OPTIONAL_AGENT_ROUTE_PATHS = frozenset(
+        {
+            "/api/agent/intake-questions",
+            "/api/agent/languages",
+            "/api/agent/agent-voices",
+            "/api/agent/agents",
+        }
+    )
+    _OPTIONAL_ROUTE_COOLDOWN_SECONDS = 300
 
     def __init__(
         self,
@@ -67,6 +76,8 @@ class BackendClient:
 
         self._dummy_db_cache: dict[str, Any] | None = None
         self._runtime_bookings: dict[str, dict[str, Any]] = {}
+        self._optional_route_cooldowns: dict[str, float] = {}
+        self._agent_config_cache: dict[str, AgentConfig] = {}
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -140,6 +151,67 @@ class BackendClient:
 
     def _agent_route_url(self, path: str) -> str:
         return f"{self._api_root_url()}{path}"
+
+    @staticmethod
+    def _normalize_url_path(path: str) -> str:
+        return (path or "").rstrip("/") or "/"
+
+    def _optional_route_key(self, url: str) -> str | None:
+        path = self._normalize_url_path(urlsplit(url).path)
+        if path in self._OPTIONAL_AGENT_ROUTE_PATHS:
+            return path
+        return None
+
+    def _optional_route_in_cooldown(self, route_key: str) -> bool:
+        cooldown_until = self._optional_route_cooldowns.get(route_key)
+        if cooldown_until is None:
+            return False
+        if time.monotonic() < cooldown_until:
+            return True
+        self._optional_route_cooldowns.pop(route_key, None)
+        return False
+
+    def _set_optional_route_cooldown(self, route_key: str, *, status_code: int | None) -> None:
+        self._optional_route_cooldowns[route_key] = time.monotonic() + self._OPTIONAL_ROUTE_COOLDOWN_SECONDS
+        logger.warning(
+            "Optional backend route disabled temporarily",
+            route=route_key,
+            status_code=status_code,
+            cooldown_seconds=self._OPTIONAL_ROUTE_COOLDOWN_SECONDS,
+        )
+
+    @staticmethod
+    def _should_count_failure_for_circuit(exc: HTTPError) -> bool:
+        if isinstance(exc, HTTPStatusError) and exc.response is not None:
+            status_code = exc.response.status_code
+            return status_code == 429 or status_code >= 500
+        return True
+
+    async def _get_optional(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> Any | None:
+        route_key = self._optional_route_key(url)
+        if route_key and self._optional_route_in_cooldown(route_key):
+            logger.info("Skipping optional backend route during cooldown", route=route_key)
+            return None
+
+        try:
+            return await self._get(url, headers=headers, params=params)
+        except HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if route_key and status_code in {401, 403, 404}:
+                self._set_optional_route_cooldown(route_key, status_code=status_code)
+                return None
+            raise
+        except BackendCommunicationError:
+            if route_key:
+                logger.warning("Skipping optional backend route because circuit is open", route=route_key)
+                return None
+            raise
 
     def _apply_runtime_overrides(self, agent: AgentConfig) -> AgentConfig:
         forwarding_number = self._runtime_forwarding_numbers.get(agent.agent_id)
@@ -421,6 +493,22 @@ class BackendClient:
         self._dummy_db_cache = self._default_dummy_db()
         return self._dummy_db_cache
 
+    def _cache_agent_config(self, config: AgentConfig, requested_agent_id: str | None = None) -> None:
+        snapshot = config.model_copy(deep=True)
+        cache_keys = {snapshot.agent_id}
+        if requested_agent_id:
+            cache_keys.add(str(requested_agent_id))
+        for key in {item for item in cache_keys if item}:
+            self._agent_config_cache[key] = snapshot
+
+    def _get_cached_agent_config(self, agent_id: str | None) -> AgentConfig | None:
+        if not agent_id:
+            return None
+        cached = self._agent_config_cache.get(str(agent_id))
+        if cached is None:
+            return None
+        return cached.model_copy(deep=True)
+
     @retry(
         reraise=True,
         retry=retry_if_exception(_retryable),
@@ -435,8 +523,11 @@ class BackendClient:
             response.raise_for_status()
             self._record_success()
             return response.json()
-        except HTTPError:
-            self._record_failure()
+        except HTTPError as exc:
+            if self._should_count_failure_for_circuit(exc):
+                self._record_failure()
+            else:
+                self._record_success()
             logger.exception("Backend GET failed", url=url)
             raise
 
@@ -457,8 +548,11 @@ class BackendClient:
             response.raise_for_status()
             self._record_success()
             return response.json()
-        except HTTPError:
-            self._record_failure()
+        except HTTPError as exc:
+            if self._should_count_failure_for_circuit(exc):
+                self._record_failure()
+            else:
+                self._record_success()
             logger.exception("Backend POST failed", url=url)
             raise
 
@@ -816,6 +910,13 @@ class BackendClient:
         timezone = str(payload.get("timezone") or "").strip()
         agent_payload = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
         agent_voice = payload.get("agent_voice") if isinstance(payload.get("agent_voice"), dict) else {}
+        agent_identifier = (
+            agent_payload.get("id")
+            or agent_payload.get("agent_id")
+            or payload.get("agent_id")
+            or payload.get("id")
+            or "default"
+        )
         services = self._normalize_business_services(payload.get("services") or [])
         faqs = self._normalize_business_faqs(payload.get("faqs") or [])
         additional_info = [
@@ -874,7 +975,7 @@ class BackendClient:
             agent_payload.get("greeting_message"),
         )
         return {
-            "agent_id": str(payload.get("id") or payload.get("agent_id") or "default"),
+            "agent_id": str(agent_identifier),
             "business_name": business_name,
             "business_category": business_type,
             "greeting": greeting,
@@ -903,14 +1004,45 @@ class BackendClient:
             "notes": [f"Business type: {business_type}"] if business_type else [],
         }
 
+    @staticmethod
+    def _business_payload_matches_agent(payload: dict[str, Any], agent_id: str) -> bool:
+        target = str(agent_id).strip()
+        if not target:
+            return True
+        nested_agent = payload.get("agent")
+        candidates: set[str] = set()
+
+        for key in ("id", "agent_id", "agent", "owner", "owner_id", "business_id", "business"):
+            value = payload.get(key)
+            if value in (None, ""):
+                continue
+            if isinstance(value, (dict, list, tuple, set)):
+                continue
+            candidates.add(str(value))
+
+        if isinstance(nested_agent, dict):
+            for key in ("id", "agent_id", "agent", "owner", "owner_id"):
+                value = nested_agent.get(key)
+                if value in (None, ""):
+                    continue
+                if isinstance(value, (dict, list, tuple, set)):
+                    continue
+                candidates.add(str(value))
+
+        return target in candidates
+
     def _select_business_payload(self, payload: Any, agent_id: str | None) -> dict[str, Any]:
         if isinstance(payload, dict):
             data = payload.get("data")
             if isinstance(data, dict):
+                if agent_id is not None and not self._business_payload_matches_agent(data, str(agent_id)):
+                    raise BackendCommunicationError(f"No business payload found for agent_id={agent_id}")
                 return data
             if isinstance(data, list):
                 payload = data
             else:
+                if agent_id is not None and not self._business_payload_matches_agent(payload, str(agent_id)):
+                    raise BackendCommunicationError(f"No business payload found for agent_id={agent_id}")
                 return payload
         if not isinstance(payload, list):
             raise BackendCommunicationError("Unsupported business payload shape")
@@ -920,8 +1052,9 @@ class BackendClient:
 
         if agent_id is not None:
             for item in payload:
-                if str(item.get("id")) == str(agent_id):
+                if isinstance(item, dict) and self._business_payload_matches_agent(item, str(agent_id)):
                     return item
+            raise BackendCommunicationError(f"No business payload found for agent_id={agent_id}")
 
         for item in payload:
             if bool(item.get("is_active", True)):
@@ -1056,7 +1189,9 @@ class BackendClient:
         business_payload: dict[str, Any],
     ) -> list[dict[str, Any]]:
         url = self._agent_route_url("/api/agent/intake-questions/")
-        payload = await self._get(url)
+        payload = await self._get_optional(url)
+        if payload is None:
+            return []
         items = self._collection_items(payload, ("questions", "results", "data", "items"))
         question_items: list[dict[str, Any]] = []
 
@@ -1082,7 +1217,9 @@ class BackendClient:
         business_payload: dict[str, Any],
     ) -> dict[str, Any]:
         url = self._agent_route_url("/api/agent/languages/")
-        payload = await self._get(url)
+        payload = await self._get_optional(url)
+        if payload is None:
+            return {}
         items = self._collection_items(payload, ("languages", "results", "data", "items"))
 
         supported_languages: list[str] = []
@@ -1131,7 +1268,9 @@ class BackendClient:
         business_payload: dict[str, Any],
     ) -> dict[str, str]:
         url = self._agent_route_url("/api/agent/agent-voices/")
-        payload = await self._get(url)
+        payload = await self._get_optional(url)
+        if payload is None:
+            return {}
         items = self._collection_items(payload, ("voices", "results", "data", "items"))
         voice_map: dict[str, str] = {}
 
@@ -1177,7 +1316,9 @@ class BackendClient:
         business_payload: dict[str, Any],
     ) -> dict[str, Any]:
         url = self._agent_route_url("/api/agent/agents/")
-        payload = await self._get(url)
+        payload = await self._get_optional(url)
+        if payload is None:
+            return {}
         items = self._collection_items(payload, ("agents", "results", "data", "items"))
 
         selected: dict[str, Any] | None = None
@@ -1402,13 +1543,21 @@ class BackendClient:
             try:
                 payload = await self._fetch_business_catalog_record(agent_id)
                 normalized = self._normalize_business_record(payload)
+                if agent_id:
+                    normalized["agent_id"] = str(agent_id)
                 normalized = await self._enrich_business_catalog_config(
                     normalized,
                     agent_id=agent_id,
                     business_payload=payload,
                 )
-                return self._apply_runtime_overrides(AgentConfig(**normalized))
+                config = self._apply_runtime_overrides(AgentConfig(**normalized))
+                self._cache_agent_config(config, requested_agent_id=agent_id)
+                return config
             except Exception:  # noqa: BLE001
+                cached = self._get_cached_agent_config(agent_id)
+                if cached is not None:
+                    logger.warning("Using cached agent config after backend fetch failure", agent_id=agent_id)
+                    return self._apply_runtime_overrides(cached)
                 logger.warning("Falling back to local dummy agent config", agent_id=agent_id)
                 return self._fallback_agent_config(agent_id)
 

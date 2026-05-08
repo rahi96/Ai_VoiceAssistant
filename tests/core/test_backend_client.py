@@ -316,6 +316,64 @@ def _make_ai_business_client_embedded_voice_only() -> BackendClient:
     )
 
 
+def _make_ai_business_client_with_business_id_only() -> BackendClient:
+    business_payload = dict(BUSINESS_PAYLOAD[0])
+    business_payload["id"] = 9001
+    business_payload["agent"] = {"id": 45}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=45":
+            return httpx.Response(200, json={"success": True, "data": business_payload})
+        if url == "http://example.test/api/agent/intake-questions/":
+            return httpx.Response(200, json=INTAKE_PAYLOAD)
+        if url == "http://example.test/api/agent/languages/":
+            return httpx.Response(200, json=LANGUAGE_PAYLOAD)
+        if url == "http://example.test/api/agent/agent-voices/":
+            return httpx.Response(200, json=VOICE_PAYLOAD)
+        if url == "http://example.test/api/agent/agents/":
+            return httpx.Response(200, json=AGENTS_PAYLOAD)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+
+
+def _make_ai_business_client_with_transient_business_failure() -> BackendClient:
+    state = {"business_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://example.test/api/business/ai-business/?agent_id=1":
+            state["business_calls"] += 1
+            if state["business_calls"] == 1:
+                return httpx.Response(200, json={"success": True, "data": BUSINESS_PAYLOAD[0]})
+            return httpx.Response(500, json={"detail": "temporary backend failure"})
+        if url in {
+            "http://example.test/api/agent/intake-questions/",
+            "http://example.test/api/agent/languages/",
+            "http://example.test/api/agent/agent-voices/",
+            "http://example.test/api/agent/agents/",
+        }:
+            return httpx.Response(401, json={"detail": "forbidden"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return BackendClient(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        base_url="http://example.test/api/",
+        api_key="legacy-api-key",
+        local_test_mode=False,
+        ai_service_jwt_secret="test-secret",
+        ai_service_issuer="ai-service",
+    )
+
+
 def _make_google_booking_client() -> BackendClient:
     google_payload = dict(BUSINESS_PAYLOAD[0])
     google_payload["integrations"] = [
@@ -615,6 +673,43 @@ def test_fetch_agent_config_uses_embedded_ai_business_voice_when_agent_routes_un
     assert config.language_voice_map["ar"] == "oO7sLA3dWfQXsKeSAjpA"
     assert config.language_voice_map["en"] == "oO7sLA3dWfQXsKeSAjpA"
     assert "Urban Glow Salon" in config.greeting
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_stays_on_real_business_when_optional_agent_routes_are_unauthorized():
+    backend = _make_ai_business_client_embedded_voice_only()
+
+    first = asyncio.run(backend.fetch_agent_config("1"))
+    second = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert first.agent_id == "1"
+    assert first.business_name == "Urban Glow Salon"
+    assert second.agent_id == "1"
+    assert second.business_name == "Urban Glow Salon"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_uses_requested_agent_id_when_business_id_differs():
+    backend = _make_ai_business_client_with_business_id_only()
+    config = asyncio.run(backend.fetch_agent_config("45"))
+
+    assert config.agent_id == "45"
+    assert config.business_name == "Urban Glow Salon"
+
+    asyncio.run(backend.client.aclose())
+
+
+def test_fetch_agent_config_uses_cached_real_business_when_backend_temporarily_fails():
+    backend = _make_ai_business_client_with_transient_business_failure()
+
+    first = asyncio.run(backend.fetch_agent_config("1"))
+    second = asyncio.run(backend.fetch_agent_config("1"))
+
+    assert first.business_name == "Urban Glow Salon"
+    assert second.business_name == "Urban Glow Salon"
+    assert second.agent_id == "1"
 
     asyncio.run(backend.client.aclose())
 
