@@ -51,8 +51,10 @@ def get_elevenlabs_client(
 ) -> ElevenLabsClient:
     return ElevenLabsClient(
         client=client,
-        api_key=settings.elevenlabs_api_key,
-        default_voice_id=settings.elevenlabs_voice_id,
+        api_key=settings.openai_api_key,
+        default_voice_id=settings.openai_tts_voice,
+        model=settings.openai_tts_model,
+        instructions=settings.openai_tts_instructions,
     )
 
 
@@ -110,8 +112,10 @@ def get_conversation_engine(request: Request) -> ConversationEngine:
     llm_client = OpenAIClient(api_key=settings.openai_api_key, model="gpt-4o")
     tts_client = ElevenLabsClient(
         client=http_client,
-        api_key=settings.elevenlabs_api_key,
-        default_voice_id=settings.elevenlabs_voice_id,
+        api_key=settings.openai_api_key,
+        default_voice_id=settings.openai_tts_voice,
+        model=settings.openai_tts_model,
+        instructions=settings.openai_tts_instructions,
     )
     from src.core.conversation.engine import CallSessionManager
     engine = ConversationEngine(

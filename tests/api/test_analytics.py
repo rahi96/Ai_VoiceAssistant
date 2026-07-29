@@ -3,6 +3,26 @@
 from src.core.services.call_store import CallStore
 
 
+def _make_store_with_calls() -> CallStore:
+    """Shared fixture: one completed call, one active call."""
+    store = CallStore()
+    now = time.time()
+
+    rec = store.start_call("call-A", agent_id="ag-1", caller_number="+1000", is_test=False)
+    rec.started_at = now - 90
+    store.end_call(
+        "call-A",
+        outcome="completed",
+        turn_count=3,
+        transcript=[{"role": "user", "content": "book cleaning"}, {"role": "assistant", "content": "Sure"}],
+        report_payload={},
+    )
+
+    # Active (not ended) call — should appear in list but with 0 duration
+    store.start_call("call-B", agent_id="ag-1", caller_number="+2000", is_test=False)
+    return store
+
+
 class _FakeSettings:
     dashboard_revenue_this_month = 71480.0
     twilio_cost_per_minute = 0.05
@@ -114,3 +134,70 @@ def test_system_health_dashboard_route(client, monkeypatch):
     assert body["profitability"]["cost_breakdown"]["openai"] > 0
     assert body["profitability"]["cost_breakdown"]["elevenlabs"] > 0
     assert body["profitability"]["gross_profit"] < 71480.0
+
+
+def test_dashboard_summary_returns_counts(client):
+    store = _make_store_with_calls()
+    client.app.state.call_store = store
+
+    response = client.get("/api/v1/analytics/summary")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_calls"] >= 1
+    assert body["calls_today"] >= 1
+    assert "avg_duration_seconds" in body
+    assert "avg_duration_formatted" in body
+    assert "pending_actions" in body
+
+
+def test_call_list_returns_recent_calls(client):
+    store = _make_store_with_calls()
+    client.app.state.call_store = store
+
+    response = client.get("/api/v1/analytics/calls")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert isinstance(body, list)
+    ids = [item["call_id"] for item in body]
+    assert "call-A" in ids
+    assert all("caller_number" in item for item in body)
+    assert all("outcome" in item for item in body)
+
+
+def test_call_list_respects_limit_param(client):
+    store = _make_store_with_calls()
+    client.app.state.call_store = store
+
+    response = client.get("/api/v1/analytics/calls", params={"limit": 1})
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+
+
+def test_call_detail_returns_transcript(client):
+    store = _make_store_with_calls()
+    client.app.state.call_store = store
+
+    response = client.get("/api/v1/analytics/call/call-A")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["call_id"] == "call-A"
+    assert body["outcome"] == "completed"
+    assert body["turn_count"] == 3
+    assert body["caller_number"] == "+1000"
+    assert any(t["role"] == "user" for t in body["transcript"])
+
+
+def test_call_detail_returns_not_found_for_missing_call(client):
+    store = CallStore()
+    client.app.state.call_store = store
+
+    response = client.get("/api/v1/analytics/call/no-such-call")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["call_id"] == "no-such-call"
+    assert body["outcome"] == "not_found"

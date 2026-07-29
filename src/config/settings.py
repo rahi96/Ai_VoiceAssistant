@@ -17,8 +17,12 @@ class Settings(BaseSettings):
     calendly_client_secret: str | None = Field(default=None, alias="CALENDLY_CLIENT_SECRET")
 
     openai_api_key: str = Field(default="dev-openai-key", alias="OPENAI_API_KEY")
+    openai_tts_model: str = Field(default="gpt-4o-mini-tts", alias="OPENAI_TTS_MODEL")
+    openai_tts_voice: str = Field(default="alloy", alias="OPENAI_TTS_VOICE")
+    openai_tts_instructions: str | None = Field(default=None, alias="OPENAI_TTS_INSTRUCTIONS")
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
 
+    # Deprecated: speech generation now uses OpenAI TTS. Kept so old .env files do not break.
     elevenlabs_api_key: str = Field(default="dev-elevenlabs-key", alias="ELEVENLABS_API_KEY")
     elevenlabs_voice_id: str = Field(default="dev-voice-id", alias="ELEVENLABS_VOICE_ID")
 
@@ -45,6 +49,11 @@ class Settings(BaseSettings):
     openai_input_cost_per_1m_tokens: float = Field(default=5.0, alias="OPENAI_INPUT_COST_PER_1M_TOKENS")
     openai_output_cost_per_1m_tokens: float = Field(default=15.0, alias="OPENAI_OUTPUT_COST_PER_1M_TOKENS")
     elevenlabs_cost_per_1k_chars: float = Field(default=0.30, alias="ELEVENLABS_COST_PER_1K_CHARS")
+
+    # OpenAI Realtime API (for sub-500ms voice latency via Twilio Media Streams)
+    openai_realtime_model: str = Field(default="gpt-realtime-2025-08-28", alias="OPENAI_REALTIME_MODEL")
+    openai_realtime_voice: str = Field(default="alloy", alias="OPENAI_REALTIME_VOICE")
+    use_realtime_api: bool = Field(default=False, alias="USE_REALTIME_API")
 
     # Redis for session persistence (falls back to in-memory when None)
     redis_url: str | None = Field(default=None, alias="REDIS_URL")

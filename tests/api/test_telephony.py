@@ -19,6 +19,8 @@ class _FakeEngine:
         agent_id: str | None = None,
         caller_number: str | None = None,
         called_number: str | None = None,
+        synthesize_greeting_audio: bool = True,
+        is_test: bool = False,
     ):
         self._sessions.add(call_id)
         self.started_agent_ids.append(agent_id)
@@ -68,10 +70,11 @@ class _FakeBackend:
 
 
 class _FakeSettings:
-    def __init__(self, validate_signature: bool = False, public_base_url: str = ""):
+    def __init__(self, validate_signature: bool = False, public_base_url: str = "", use_realtime_api: bool = False):
         self.public_base_url = public_base_url
         self.twilio_validate_signature = validate_signature
         self.twilio_auth_token = "test-token"
+        self.use_realtime_api = use_realtime_api
 
 
 def _overrides(client, engine):

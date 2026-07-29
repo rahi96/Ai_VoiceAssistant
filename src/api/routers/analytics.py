@@ -311,11 +311,11 @@ def _build_openai_health_card(settings) -> ProviderHealthCard:
 
 
 def _build_elevenlabs_health_card(settings, avg_latency_seconds: float) -> ProviderHealthCard:
-    if not _is_configured(settings.elevenlabs_api_key, disallow_prefixes=("dev-",)):
+    if not _is_configured(settings.openai_api_key, disallow_prefixes=("dev-",)):
         return ProviderHealthCard(status="not_configured", detail="API key missing")
     if avg_latency_seconds >= 2.5:
         return ProviderHealthCard(status="degraded", detail="High latency")
-    return ProviderHealthCard(status="operational", detail="Voice synthesis healthy")
+    return ProviderHealthCard(status="operational", detail="OpenAI voice synthesis healthy")
 
 
 def _build_database_health_card(request: Request) -> ProviderHealthCard:

@@ -14,6 +14,7 @@ and multi-intent turns naturally.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -59,14 +60,37 @@ class CallSession(BaseModel):
         self.last_activity = time.monotonic()
 
     def add_message(self, role: str, content: str) -> None:
-        """Append a message to conversation history with sliding window."""
+        """Append a message to conversation history with compression."""
         if content:
             self.conversation_history.append({"role": role, "content": content})
-            # Keep last 30 messages to stay within token limits
             if len(self.conversation_history) > 30:
-                self.conversation_history = self.conversation_history[-30:]
+                self._compress_history()
         if role == "user":
             self.turn_count += 1
+
+    def _compress_history(self) -> None:
+        """Compress older turns into a summary block to reduce token count."""
+        if len(self.conversation_history) <= 14:
+            return
+        keep_recent = self.conversation_history[-8:]
+        older = self.conversation_history[:-8]
+        topics: list[str] = []
+        for msg in older:
+            if msg.get("role") == "user" and msg.get("content"):
+                text = str(msg["content"])[:80]
+                topics.append(text)
+        summary_text = "Earlier in this call: " + " | ".join(topics[:6]) if topics else "Earlier in this call: general inquiry."
+        state_bits: list[str] = []
+        if self.state.get("last_booking_ref"):
+            state_bits.append(f"Booking confirmed: {self.state['last_booking_ref']}")
+        if self.state.get("active_intent"):
+            state_bits.append(f"Intent: {self.state['active_intent']}")
+        if state_bits:
+            summary_text += " " + " | ".join(state_bits)
+        self.conversation_history = [
+            {"role": "system", "content": summary_text},
+            *keep_recent,
+        ]
 
     @property
     def call_duration_seconds(self) -> float:
@@ -177,6 +201,7 @@ class ConversationEngine:
         is_test: bool = False,
         caller_number: str | None = None,
         called_number: str | None = None,
+        synthesize_greeting_audio: bool = True,
     ) -> dict[str, str]:
         """Create a new call session and return the greeting."""
         agent_config = await self.backend_client.fetch_agent_config(agent_id)
@@ -184,11 +209,12 @@ class ConversationEngine:
         if not self._subscription_access_granted(agent_config):
             blocked_action = self._subscription_block_response(agent_config)
             audio_url = ""
-            try:
-                voice_id = agent_config.language_voice_map.get(preferred_language.lower(), None)
-                audio_url = await self.tts_client.synthesize_text(blocked_action["text_to_speak"], voice_id=voice_id)
-            except Exception:  # noqa: BLE001
-                logger.warning("Subscription-block TTS failed", call_id=call_id)
+            if synthesize_greeting_audio:
+                try:
+                    voice_id = agent_config.language_voice_map.get(preferred_language.lower(), None)
+                    audio_url = await self.tts_client.synthesize_text(blocked_action["text_to_speak"], voice_id=voice_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Subscription-block TTS failed", call_id=call_id)
 
             session = CallSession(
                 call_id=call_id,
@@ -250,14 +276,40 @@ class ConversationEngine:
 
         # TTS for greeting
         audio_url = ""
-        try:
-            voice_id = agent_config.language_voice_map.get(preferred_language, None)
-            audio_url = await self.tts_client.synthesize_text(greeting, voice_id=voice_id)
-        except Exception:  # noqa: BLE001
-            logger.warning("Greeting TTS failed", call_id=call_id)
+        if synthesize_greeting_audio:
+            try:
+                voice_id = agent_config.language_voice_map.get(preferred_language, None)
+                audio_url = await self.tts_client.synthesize_text(greeting, voice_id=voice_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("Greeting TTS failed", call_id=call_id)
+
+        # Pre-warm TTS cache for common responses in background
+        asyncio.create_task(self._prewarm_faq_audio(agent_config, preferred_language))
 
         logger.bind(call_id=call_id).info("Session started", agent_id=agent_config.agent_id)
         return {"text": greeting, "audio_url": audio_url}
+
+    async def _prewarm_faq_audio(self, agent_config: Any, language: str) -> None:
+        """Pre-synthesize common responses so they are instant on first use."""
+        voice_id = agent_config.language_voice_map.get(language)
+        candidates = []
+        if agent_config.business_hours:
+            candidates.append(f"Our business hours are {agent_config.business_hours}.")
+        if agent_config.coverage_areas:
+            candidates.append(f"We serve {', '.join(agent_config.coverage_areas[:3])}.")
+        if agent_config.service_catalog:
+            names = [s.name for s in agent_config.service_catalog[:4]]
+            candidates.append(f"We offer {', '.join(names)}.")
+        if agent_config.cancellation_policy:
+            candidates.append(agent_config.cancellation_policy)
+
+        async def _warm(text: str) -> None:
+            try:
+                await self.tts_client.synthesize_audio_bytes(text, voice_id=voice_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+        await asyncio.gather(*[_warm(t) for t in candidates if t])
 
     async def process_user_input(
         self,
@@ -448,6 +500,9 @@ class ConversationEngine:
             order_or_booking.setdefault("interaction_type", "booking")
             order_or_booking["service_type"] = matched_service
 
+        # Capture service-specific details
+        self._capture_service_specific_details(text, last_assistant_message, order_or_booking)
+
         if order_or_booking.get("interaction_type") == "booking":
             order_or_booking.setdefault("type", "booking")
 
@@ -510,46 +565,108 @@ class ConversationEngine:
         return None
 
     @staticmethod
-    def _extract_preferred_time(text: str, last_assistant_message: str) -> str | None:
-        if not (
-            any(token in text.lower() for token in {"am", "pm", "morning", "afternoon", "evening", "night"})
-            or any(token in last_assistant_message for token in {"what time", "preferred time", "time works best"})
-        ):
-            return None
+    def _capture_service_specific_details(text: str, last_assistant_message: str, order_or_booking: dict[str, Any]) -> None:
+        """Extract service-specific fields (property type, rooms, allergies, etc.) from user text."""
+        lowered = text.lower()
+        agent_lower = last_assistant_message.lower()
 
-        time_match = re.search(
-            r"\b(\d{1,2}(?::\d{2})?\s?(?:a\.?m\.?|p\.?m\.?)|\d{1,2}(?::\d{2})?\s?(?:am|pm)|morning|afternoon|evening|night)\b",
-            text,
-            re.IGNORECASE,
-        )
-        if time_match:
-            return time_match.group(1).strip()
+        # Property type: apartment / villa / office
+        if not order_or_booking.get("property_type"):
+            prop_match = re.search(r"\b(apartment|villa|office|house|flat)\b", lowered)
+            if prop_match:
+                order_or_booking["property_type"] = prop_match.group(1)
+
+        # Rooms and bathrooms: "4 rooms and 2 bathrooms" / "four rooms"
+        if not order_or_booking.get("rooms_bathrooms"):
+            rooms_match = re.search(
+                r"(\d+|one|two|three|four|five|six)\s+(?:bed)?rooms?\s*(?:and\s*(\d+|one|two|three)\s*bathrooms?)?",
+                lowered,
+            )
+            if rooms_match and any(token in agent_lower for token in {"room", "bedroom", "bathroom", "property"}):
+                order_or_booking["rooms_bathrooms"] = text.strip(" .")
+
+        # Focus areas: kitchen / bathroom / floors / all / everything
+        if not order_or_booking.get("focus_areas"):
+            if any(token in lowered for token in {"kitchen", "bathroom", "floor", "everything", "all area", "all room"}):
+                if any(token in agent_lower for token in {"focus", "area", "specific", "clean"}):
+                    order_or_booking["focus_areas"] = text.strip(" .")
+
+        # Allergies
+        if not order_or_booking.get("allergies"):
+            if any(token in agent_lower for token in {"allerg", "chemical", "sensitiv"}):
+                if any(token in lowered for token in {"no allerg", "no chemical", "none", "not have", "don't have", "do not have"}):
+                    order_or_booking["allergies"] = "none"
+                elif "allerg" in lowered or "chemical" in lowered:
+                    order_or_booking["allergies"] = text.strip(" .")
+
+        # AC units count
+        if not order_or_booking.get("ac_unit_count"):
+            ac_match = re.search(r"(\d+|one|two|three|four|five)\s+(?:ac|air\s*con)", lowered)
+            if ac_match:
+                order_or_booking["ac_unit_count"] = ac_match.group(0)
+
+    @staticmethod
+    def _extract_preferred_time(text: str, last_assistant_message: str) -> str | None:
+        _TIME_PATTERN = r"\b(\d{1,2}(?::\d{2})?\s?(?:a\.?m\.?|p\.?m\.?)|\d{1,2}(?::\d{2})?\s?(?:am|pm)|morning|afternoon|evening|night)\b"
+        lowered = text.lower()
+
+        # Direct time mention in user's own text
+        if any(token in lowered for token in {"am", "pm", "morning", "afternoon", "evening", "night"}):
+            time_match = re.search(_TIME_PATTERN, text, re.IGNORECASE)
+            if time_match:
+                return time_match.group(1).strip()
+
+        # User is asking about time or agent asked
+        if any(token in last_assistant_message for token in {"what time", "preferred time", "time works best", "time work", "time on"}):
+            time_match = re.search(_TIME_PATTERN, text, re.IGNORECASE)
+            if time_match:
+                return time_match.group(1).strip()
+
+        # User agreed to a time the agent suggested ("okay, that's fine", "yes", "sure")
+        _AGREEMENTS = {"okay", "ok", "fine", "sure", "yes", "yep", "yeah", "alright", "sounds good", "that works", "that's good", "perfect", "great"}
+        if any(word in lowered for word in _AGREEMENTS):
+            agent_time = re.search(_TIME_PATTERN, last_assistant_message, re.IGNORECASE)
+            if agent_time:
+                return agent_time.group(1).strip()
+
         return None
 
     @staticmethod
     def _extract_preferred_date(text: str, last_assistant_message: str) -> str | None:
+        _DATE_TOKENS = {
+            "today", "tomorrow", "april", "may", "june", "july", "august",
+            "september", "october", "november", "december", "january",
+            "february", "march", "monday", "tuesday", "wednesday", "thursday",
+            "friday", "saturday", "sunday", "next",
+        }
+        _AGREEMENTS = {"okay", "ok", "fine", "sure", "yes", "yep", "yeah", "alright", "sounds good", "that works", "that's good", "perfect", "great"}
         lowered = text.lower()
-        has_date_words = any(
-            token in lowered
-            for token in {
-                "today", "tomorrow", "april", "may", "june", "july", "august",
-                "september", "october", "november", "december", "january",
-                "february", "march", "monday", "tuesday", "wednesday", "thursday",
-                "friday", "saturday", "sunday",
-            }
-        )
+        has_date_words = any(token in lowered for token in _DATE_TOKENS)
         has_day_number = bool(re.search(r"\b\d{1,2}(st|nd|rd|th)?\b", text, re.IGNORECASE))
-        looks_like_time_only = bool(
-            re.search(r"\b\d{1,2}:\d{2}\s?(?:a\.?m\.?|p\.?m\.?|am|pm)\b", text, re.IGNORECASE)
-        )
-        if not (
-            has_date_words
-            or (has_day_number and not looks_like_time_only)
-            or any(token in last_assistant_message for token in {"what date", "preferred date", "which date"})
-        ):
-            return None
+        looks_like_time_only = bool(re.search(r"\b\d{1,2}:\d{2}\s?(?:a\.?m\.?|p\.?m\.?|am|pm)\b", text, re.IGNORECASE))
 
-        return text.strip(" .")
+        if has_date_words or (has_day_number and not looks_like_time_only):
+            return text.strip(" .")
+
+        if any(token in last_assistant_message for token in {"what date", "preferred date", "which date"}):
+            return text.strip(" .")
+
+        # User agreed to a date the agent suggested
+        if any(word in lowered for word in _AGREEMENTS):
+            agent_has_date = any(token in last_assistant_message.lower() for token in _DATE_TOKENS)
+            agent_has_day = bool(re.search(r"\b\d{1,2}(st|nd|rd|th)?\b", last_assistant_message, re.IGNORECASE))
+            if agent_has_date or agent_has_day:
+                # Extract the date phrase from the agent's message
+                date_match = re.search(
+                    r"\b(today|tomorrow|next\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+                    r"|\d{1,2}(?:st|nd|rd|th)?(?:\s+(?:of\s+)?(?:january|february|march|april|may|june|july|august|september|october|november|december))?)\b",
+                    last_assistant_message,
+                    re.IGNORECASE,
+                )
+                if date_match:
+                    return date_match.group(0).strip()
+
+        return None
 
     @staticmethod
     def _extract_guest_count(text: str, last_assistant_message: str) -> int | None:
@@ -1022,6 +1139,31 @@ class ConversationEngine:
                 )
             system_prompt = f"{system_prompt}\n\n" + "\n".join(factual_lines)
 
+        # Inject collected booking state so LLM never re-asks for already-provided info
+        order_or_booking = session.state.get("order_or_booking") or {}
+        customer = session.state.get("customer_details") or {}
+        collected: list[str] = []
+        if order_or_booking.get("service_type"):
+            collected.append(f"service_type: {order_or_booking['service_type']}")
+        if order_or_booking.get("location"):
+            collected.append(f"location: {order_or_booking['location']}")
+        if order_or_booking.get("preferred_date"):
+            collected.append(f"preferred_date: {order_or_booking['preferred_date']}")
+        if order_or_booking.get("preferred_time"):
+            collected.append(f"preferred_time: {order_or_booking['preferred_time']}")
+        if customer.get("name"):
+            collected.append(f"customer_name: {customer['name']}")
+        if customer.get("phone_number"):
+            collected.append(f"phone_number: {customer['phone_number']}")
+        for key in ("property_type", "rooms_bathrooms", "focus_areas", "allergies", "ac_unit_count", "issue_description"):
+            if order_or_booking.get(key):
+                collected.append(f"{key}: {order_or_booking[key]}")
+        if collected:
+            system_prompt += (
+                "\n\nBOOKING DETAILS ALREADY COLLECTED — DO NOT RE-ASK ANY OF THESE:\n"
+                + "\n".join(f"  - {c}" for c in collected)
+            )
+
         result = await self.llm_client.conversation_turn(
             system_prompt=system_prompt,
             conversation_history=session.conversation_history[:-1],
@@ -1043,24 +1185,26 @@ class ConversationEngine:
         final_action = "speak"
         transfer_number = None
 
-        for tc in tool_calls:
-            tool_output = await execute_tool_call(
+        # Run all tool calls in parallel — saves ~200ms per additional tool call
+        async def _run_tool(tc: dict[str, Any]) -> dict[str, Any]:
+            output = await execute_tool_call(
                 tool_name=tc["name"],
                 arguments=tc["arguments"],
                 backend_client=self.backend_client,
                 agent_config=session.agent_config,
                 session_state=session.state,
             )
-            tool_results.append({
-                "tool_call_id": tc["id"],
-                "output": tool_output,
-            })
+            return {"tool_call_id": tc["id"], "name": tc["name"], "output": output}
 
-            if tc["name"] == "end_call":
+        raw_results = await asyncio.gather(*[_run_tool(tc) for tc in tool_calls], return_exceptions=False)
+
+        for raw in raw_results:
+            tool_results.append({"tool_call_id": raw["tool_call_id"], "output": raw["output"]})
+            if raw["name"] == "end_call":
                 final_action = "hangup"
-            elif tc["name"] == "transfer_to_human":
+            elif raw["name"] == "transfer_to_human":
                 final_action = "transfer"
-                transfer_number = tool_output.get("transfer_number")
+                transfer_number = raw["output"].get("transfer_number")
 
         raw_message = result.get("raw_message")
         assistant_msg: dict[str, Any] = {"role": "assistant"}
@@ -1085,11 +1229,10 @@ class ConversationEngine:
         session.conversation_history.append(assistant_msg)
 
         for tr in tool_results:
-            import json as _json
             session.conversation_history.append({
                 "role": "tool",
                 "tool_call_id": tr["tool_call_id"],
-                "content": _json.dumps(tr["output"]),
+                "content": json.dumps(tr["output"]),
             })
 
         try:

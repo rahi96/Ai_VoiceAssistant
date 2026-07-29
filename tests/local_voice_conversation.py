@@ -66,7 +66,7 @@ class PlaybackHandle:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Local real voice conversation: mic input + ElevenLabs spoken output."
+        description="Local real voice conversation: mic input + OpenAI spoken output."
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--endpoint", default="/api/v1/telephony/webhook/inbound")
@@ -208,44 +208,126 @@ def _transcribe(openai_client: OpenAI, wav_bytes: bytes) -> str:
     return (result.text or "").strip()
 
 
-def _elevenlabs_pcm(
+def _openai_tts_wav(
     text: str,
     api_key: str,
-    voice_id: str,
-    sample_rate: int,
+    voice: str,
+    model: str,
+    instructions: str | None,
+    timeout_seconds: float,
 ) -> bytes:
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=pcm_{sample_rate}"
+    url = "https://api.openai.com/v1/audio/speech"
     headers = {
-        "xi-api-key": api_key,
-        "Accept": "audio/pcm",
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "audio/wav",
         "Content-Type": "application/json",
     }
     payload: dict[str, Any] = {
-        "text": text,
-        "model_id": "eleven_turbo_v2_5",  # ~50% faster than multilingual_v2
+        "model": model,
+        "voice": {"id": voice} if voice.startswith("voice_") else voice,
+        "input": text,
+        "response_format": "wav",
     }
-    resp = httpx.post(url, headers=headers, json=payload, timeout=30)
-    resp.raise_for_status()
-    return resp.content
+    if instructions:
+        payload["instructions"] = instructions
+
+    timeout = httpx.Timeout(timeout_seconds, connect=15.0)
+    last_timeout: httpx.TimeoutException | None = None
+    for attempt in range(1, 4):
+        try:
+            resp = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            return resp.content
+        except httpx.TimeoutException as exc:
+            last_timeout = exc
+            if attempt < 3:
+                time.sleep(0.75 * attempt)
+                continue
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:500]
+            if exc.response.status_code == 429:
+                raise RuntimeError(
+                    "OpenAI TTS returned 429 Too Many Requests. "
+                    "This usually means the API project is rate-limited or out of quota/credits. "
+                    f"Response: {detail}"
+                ) from exc
+            raise RuntimeError(f"OpenAI TTS failed with HTTP {exc.response.status_code}: {detail}") from exc
+
+    raise RuntimeError(
+        f"OpenAI TTS timed out after 3 attempts. Last timeout: {last_timeout}. "
+        "Try increasing OPENAI_TTS_TIMEOUT_SECONDS or use a network/project with lower latency."
+    )
 
 
-def _prepare_audio(text: str, api_key: str, voice_id: str, sample_rate: int) -> np.ndarray:
+def _prepare_audio(
+    text: str,
+    api_key: str,
+    voice: str,
+    model: str,
+    instructions: str | None,
+    timeout_seconds: float,
+) -> tuple[np.ndarray, int]:
     if not text.strip():
-        return np.array([], dtype=np.float32)
-    pcm = _elevenlabs_pcm(text, api_key=api_key, voice_id=voice_id, sample_rate=sample_rate)
-    audio_int16 = np.frombuffer(pcm, dtype=np.int16)
-    return audio_int16.astype(np.float32) / 32768.0
+        return np.array([], dtype=np.float32), 24000
+    wav_bytes = _openai_tts_wav(
+        text,
+        api_key=api_key,
+        voice=voice,
+        model=model,
+        instructions=instructions,
+        timeout_seconds=timeout_seconds,
+    )
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sample_rate = wf.getframerate()
+        channels = wf.getnchannels()
+        width = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+
+    if width != 2:
+        raise RuntimeError(f"Unsupported OpenAI TTS sample width: {width}")
+    audio_int16 = np.frombuffer(frames, dtype=np.int16)
+    if channels > 1:
+        audio_int16 = audio_int16.reshape(-1, channels).mean(axis=1).astype(np.int16)
+    return audio_int16.astype(np.float32) / 32768.0, sample_rate
 
 
-def _speak_blocking(text: str, api_key: str, voice_id: str, sample_rate: int) -> None:
-    audio = _prepare_audio(text, api_key=api_key, voice_id=voice_id, sample_rate=sample_rate)
+def _speak_blocking(
+    text: str,
+    api_key: str,
+    voice: str,
+    model: str,
+    instructions: str | None,
+    timeout_seconds: float,
+) -> None:
+    audio, sample_rate = _prepare_audio(
+        text,
+        api_key=api_key,
+        voice=voice,
+        model=model,
+        instructions=instructions,
+        timeout_seconds=timeout_seconds,
+    )
     if audio.size == 0:
         return
     sd.play(audio, samplerate=sample_rate, blocking=True)
 
 
-def _speak_non_blocking(text: str, api_key: str, voice_id: str, sample_rate: int) -> PlaybackHandle:
-    audio = _prepare_audio(text, api_key=api_key, voice_id=voice_id, sample_rate=sample_rate)
+def _speak_non_blocking(
+    text: str,
+    api_key: str,
+    voice: str,
+    model: str,
+    instructions: str | None,
+    timeout_seconds: float,
+) -> PlaybackHandle:
+    audio, sample_rate = _prepare_audio(
+        text,
+        api_key=api_key,
+        voice=voice,
+        model=model,
+        instructions=instructions,
+        timeout_seconds=timeout_seconds,
+    )
     handle = PlaybackHandle(audio=audio, sample_rate=sample_rate)
     handle.start()
     return handle
@@ -304,19 +386,20 @@ def _send_turn(
 
 
 def main() -> int:
-    load_dotenv(".env")
+    env_path = os.path.abspath(".env")
+    load_dotenv(env_path)
     args = parse_args()
     call_id = args.call_id or str(uuid.uuid4())
 
     openai_key = os.getenv("OPENAI_API_KEY", "")
-    eleven_key = os.getenv("ELEVENLABS_API_KEY", "")
-    eleven_voice_id = os.getenv("ELEVENLABS_VOICE_ID", "")
+    tts_model = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
+    tts_voice = os.getenv("OPENAI_TTS_VOICE", "alloy")
+    tts_instructions = os.getenv("OPENAI_TTS_INSTRUCTIONS") or None
+    tts_timeout_seconds = float(os.getenv("OPENAI_TTS_TIMEOUT_SECONDS", "90"))
 
     if not openai_key:
-        print("OPENAI_API_KEY is missing in .env")
-        return 1
-    if not eleven_key or not eleven_voice_id:
-        print("ELEVENLABS_API_KEY or ELEVENLABS_VOICE_ID is missing in .env")
+        env_size = os.path.getsize(env_path) if os.path.exists(env_path) else 0
+        print(f"OPENAI_API_KEY is missing in {env_path} (size={env_size} bytes)")
         return 1
 
     openai_client = OpenAI(api_key=openai_key)
@@ -353,13 +436,27 @@ def main() -> int:
             # Speak farewell text BEFORE hanging up
             for text in talk_texts:
                 if text.strip():
-                    _speak_blocking(text, api_key=eleven_key, voice_id=eleven_voice_id, sample_rate=args.output_rate)
+                    _speak_blocking(
+                        text,
+                        api_key=openai_key,
+                        voice=tts_voice,
+                        model=tts_model,
+                        instructions=tts_instructions,
+                        timeout_seconds=tts_timeout_seconds,
+                    )
             print("call ended by agent")
             return 0
 
         if not has_listen:
             for text in talk_texts:
-                _speak_blocking(text, api_key=eleven_key, voice_id=eleven_voice_id, sample_rate=args.output_rate)
+                _speak_blocking(
+                    text,
+                    api_key=openai_key,
+                    voice=tts_voice,
+                    model=tts_model,
+                    instructions=tts_instructions,
+                    timeout_seconds=tts_timeout_seconds,
+                )
             # If the agent did not ask to listen, send an empty follow-up tick.
             try:
                 ncco = _send_turn(
@@ -381,16 +478,20 @@ def main() -> int:
             if args.barge_in:
                 playback = _speak_non_blocking(
                     full_text,
-                    api_key=eleven_key,
-                    voice_id=eleven_voice_id,
-                    sample_rate=args.output_rate,
+                    api_key=openai_key,
+                    voice=tts_voice,
+                    model=tts_model,
+                    instructions=tts_instructions,
+                    timeout_seconds=tts_timeout_seconds,
                 )
             else:
                 _speak_blocking(
                     full_text,
-                    api_key=eleven_key,
-                    voice_id=eleven_voice_id,
-                    sample_rate=args.output_rate,
+                    api_key=openai_key,
+                    voice=tts_voice,
+                    model=tts_model,
+                    instructions=tts_instructions,
+                    timeout_seconds=tts_timeout_seconds,
                 )
 
         print("\nListening...")
@@ -460,4 +561,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except RuntimeError as exc:
+        print(f"Local voice conversation failed: {exc}")
+        sys.exit(1)

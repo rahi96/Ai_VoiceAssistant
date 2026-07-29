@@ -79,6 +79,7 @@ async def inbound_webhook(
                 agent_id=agent_id,
                 caller_number=payload.from_number,
                 called_number=payload.to_number,
+                synthesize_greeting_audio=False,
             )
             if greeting.get("action") == "hangup":
                 await engine.end_call(call_id)

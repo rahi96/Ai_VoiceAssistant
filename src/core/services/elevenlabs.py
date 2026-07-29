@@ -17,32 +17,70 @@ def _retryable(exc: Exception) -> bool:
 
 
 class ElevenLabsClient:
+    """OpenAI TTS-backed compatibility wrapper for the previous ElevenLabs client."""
+
     _audio_cache: dict[str, tuple[float, bytes]] = {}
     _cache_ttl_seconds = 900
-    _synthesis_cache: dict[tuple[str, str], tuple[float, bytes]] = {}
+    _synthesis_cache: dict[tuple[str, str, str], tuple[float, bytes]] = {}
+    _openai_voices = {
+        "alloy",
+        "ash",
+        "ballad",
+        "cedar",
+        "coral",
+        "echo",
+        "fable",
+        "marin",
+        "nova",
+        "onyx",
+        "sage",
+        "shimmer",
+        "verse",
+    }
 
-    def __init__(self, client: AsyncClient, api_key: str, default_voice_id: str):
+    def __init__(
+        self,
+        client: AsyncClient,
+        api_key: str,
+        default_voice_id: str,
+        model: str = "gpt-4o-mini-tts",
+        instructions: str | None = None,
+    ):
         self.client = client
         self.api_key = api_key
-        self.default_voice_id = default_voice_id
+        self.default_voice_id = default_voice_id or "alloy"
+        self.model = model
+        self.instructions = instructions
         self._voice_cache: set[str] = {default_voice_id}
 
     @staticmethod
     def _looks_like_placeholder_voice_id(voice_id: str) -> bool:
         normalized = (voice_id or "").strip().lower()
-        return normalized.startswith("11labs-") or normalized.startswith("elevenlabs-")
+        return (
+            normalized.startswith("11labs-")
+            or normalized.startswith("elevenlabs-")
+            or normalized.startswith("dev-")
+        )
 
     def _resolve_voice(self, voice_id: str | None) -> str:
-        if voice_id and not self._looks_like_placeholder_voice_id(voice_id):
-            self._voice_cache.add(voice_id)
-            return voice_id
-        if voice_id and self._looks_like_placeholder_voice_id(voice_id):
+        requested = (voice_id or "").strip()
+        normalized = requested.lower()
+        default_normalized = self.default_voice_id.lower()
+        default_voice = default_normalized if default_normalized in self._openai_voices else "alloy"
+
+        if normalized in self._openai_voices:
+            self._voice_cache.add(normalized)
+            return normalized
+        if requested and requested.startswith("voice_"):
+            self._voice_cache.add(requested)
+            return requested
+        if requested:
             logger.warning(
-                "Ignoring placeholder ElevenLabs voice id and using default voice",
+                "Ignoring non-OpenAI voice id and using default OpenAI voice",
                 requested_voice_id=voice_id,
-                fallback_voice_id=self.default_voice_id,
+                fallback_voice_id=default_voice,
             )
-        return self.default_voice_id
+        return default_voice
 
     @retry(
         reraise=True,
@@ -53,21 +91,32 @@ class ElevenLabsClient:
     )
     async def synthesize_audio_bytes(self, text: str, voice_id: str | None = None) -> bytes:
         voice = self._resolve_voice(voice_id)
-        cache_key = (voice, text.strip())
+        cache_key = (self.model, voice, text.strip())
         self._prune_audio_cache()
         cached = self._synthesis_cache.get(cache_key)
         if cached is not None:
             return cached[1]
 
-        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}"
-        payload = {"text": text, "model_id": "eleven_turbo_v2_5"}
-        headers = {"xi-api-key": self.api_key, "Accept": "audio/mpeg"}
+        url = "https://api.openai.com/v1/audio/speech"
+        payload = {
+            "model": self.model,
+            "voice": {"id": voice} if voice.startswith("voice_") else voice,
+            "input": text,
+            "response_format": "mp3",
+        }
+        if self.instructions:
+            payload["instructions"] = self.instructions
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "audio/mpeg",
+            "Content-Type": "application/json",
+        }
         try:
             response = await self.client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             audio_bytes = response.content
             self._synthesis_cache[cache_key] = (time.monotonic(), audio_bytes)
-            logger.info("Generated TTS", voice_id=voice)
+            logger.info("Generated OpenAI TTS", voice_id=voice, model=self.model)
             return audio_bytes
         except HTTPError as exc:  # includes HTTPStatusError
             logger.exception("TTS generation failed")
@@ -83,21 +132,19 @@ class ElevenLabsClient:
         text: str,
         voice_id: str | None = None,
     ) -> AsyncIterator[bytes]:
-        """Streaming TTS — yields audio chunks for low-latency playback.
-
-        Uses ElevenLabs streaming endpoint to start receiving audio
-        before the full text is synthesized. This dramatically reduces
-        time-to-first-byte (TTFB).
-        """
+        """Streaming TTS — yields OpenAI audio chunks as they arrive."""
         voice = self._resolve_voice(voice_id)
-        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream"
+        url = "https://api.openai.com/v1/audio/speech"
         payload = {
-            "text": text,
-            "model_id": "eleven_multilingual_v2",
-            "output_format": "mp3_44100_128",
+            "model": self.model,
+            "voice": {"id": voice} if voice.startswith("voice_") else voice,
+            "input": text,
+            "response_format": "mp3",
         }
+        if self.instructions:
+            payload["instructions"] = self.instructions
         headers = {
-            "xi-api-key": self.api_key,
+            "Authorization": f"Bearer {self.api_key}",
             "Accept": "audio/mpeg",
             "Content-Type": "application/json",
         }
@@ -112,20 +159,10 @@ class ElevenLabsClient:
 
     async def synthesize_text_fast(self, text: str, voice_id: str | None = None) -> str:
         """Turbo TTS — uses faster model for lower latency at slight quality tradeoff."""
-        voice = self._resolve_voice(voice_id)
-        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}"
-        payload = {
-            "text": text,
-            "model_id": "eleven_turbo_v2_5",  # Faster model
-            "output_format": "mp3_22050_32",   # Smaller output
-        }
-        headers = {"xi-api-key": self.api_key, "Accept": "audio/mpeg"}
         try:
-            response = await self.client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            audio_bytes = response.content
+            audio_bytes = await self.synthesize_audio_bytes(text, voice_id)
             data_url = "data:audio/mpeg;base64," + base64.b64encode(audio_bytes).decode()
-            logger.info("Generated turbo TTS", voice_id=voice, text_len=len(text))
+            logger.info("Generated fast OpenAI TTS", text_len=len(text))
             return data_url
         except HTTPError as exc:
             logger.exception("Turbo TTS failed, falling back to standard")

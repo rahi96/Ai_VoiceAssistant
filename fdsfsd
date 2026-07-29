@@ -1,0 +1,173 @@
+[33mcommit 981d34092b2f5f2303e240e33d4c049a9d2b2536[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m
+Author: ridamroy202-debug <ridamroy202@gmail.com>
+Date:   Fri May 8 20:29:14 2026 +0600
+
+    Test voice business data problem resolved
+
+[33mcommit e208ce7793cfbc4320566fd4740440bf5b4ff0d2[m
+Author: ridamroy202-debug <ridamroy202@gmail.com>
+Date:   Wed Apr 29 17:32:12 2026 +0600
+
+    In the test route the real voice will be selected
+
+[33mcommit f55bce77b98198514c9570773663c890294298d0[m
+Author: ridamroy202-debug <ridamroy202@gmail.com>
+Date:   Wed Apr 29 16:30:46 2026 +0600
+
+    Test route connected with the real business data
+
+[33mcommit 4f003e81178d0f7d81ea7442d32924b23d271575[m
+Author: ridamroy202-debug <ridamroy202@gmail.com>
+Date:   Mon Apr 27 20:27:31 2026 +0600
+
+    Subscription, google calander integration done
+
+[33mcommit fda3166e6aaa53242daf3de925b918d70d93d870[m
+Author: ridamroy202-debug <ridamroy202@gmail.com>
+Date:   Sun Apr 19 17:57:00 2026 +0600
+
+    feat: System health and Predeicted AI cost added
+
+[33mcommit 4503e09cfa67f85825f4f4dfed35fbdc767f7a26[m
+Author: ridamroy202-debug <ridamroy202@gmail.com>
+Date:   Sun Apr 19 10:28:52 2026 +0600
+
+    MongoDB added & dummy json DB removed and before removing dummy db fuction
+
+[33mcommit ab5631b4a93ecf7352e31766ca067c054331ab3c[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Thu Apr 16 16:02:34 2026 +0600
+
+    Call report push solved and business category added
+
+[33mcommit 7bbfdf1e4d9131dd57a2a8ad3158b2343ece0bb5[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Apr 15 16:13:39 2026 +0600
+
+    Test route added
+
+[33mcommit 5723fbd2a7b56dbb4b5a5040774db675f548c522[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Apr 15 12:10:09 2026 +0600
+
+    Voice test route added
+
+[33mcommit a843abe19d53ad971fb764d603c553c233afa0b3[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Sat Apr 11 17:21:16 2026 +0600
+
+    Call report response refectored
+
+[33mcommit 40dfb5fcba7345959169a8cd578f9280374556c9[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Fri Apr 10 18:45:00 2026 +0600
+
+    perf: The lateny is reduced
+
+[33mcommit c08bb1c8fc7ac562a9bd5b73307c6514edeeeeab[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Fri Apr 10 16:19:19 2026 +0600
+
+    feat: Agent language and intake question route added
+
+[33mcommit aa10ec424b85ca71fde7c7f56089675b674b5c29[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Fri Apr 10 15:43:34 2026 +0600
+
+    feat: Elavenlabs voice model added with twilio
+
+[33mcommit 69abafae79eaa377fce49b6b17ade7c49c64e557[m
+Author: Solaiman Hossain <slmnsnto@gmail.com>
+Date:   Fri Apr 10 12:02:45 2026 +0600
+
+    feat: add root path
+
+[33mcommit d29672ed97adc1fb42dda6b753fb7a5dcd1a2b3f[m
+Author: Solaiman Hossain <slmnsnto@gmail.com>
+Date:   Fri Apr 10 11:59:29 2026 +0600
+
+    fix: update folder name
+
+[33mcommit 437722b4513c5c0015a42cadbad6b4aa60492468[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Thu Apr 9 22:03:51 2026 +0600
+
+    Databse connected
+
+[33mcommit e3aa506d2894ea137417bb4f51f77cc8bf1d6cc6[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Mar 18 12:18:15 2026 +0600
+
+    mistake
+
+[33mcommit 2cf304bd59a80405d81ad7d99bc8b38d6deb7067[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Mar 18 12:03:37 2026 +0600
+
+    added the github cicd
+
+[33mcommit bf1924dd6b506a7570d24455a471466610eef839[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Mar 18 11:59:13 2026 +0600
+
+    added the docekrfile and docker-compose
+
+[33mcommit b52d4f63aabc41fdcd71e00d321c8937de7ff221[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Tue Mar 17 14:59:37 2026 +0600
+
+     Number search and number created successfully implemented
+
+[33mcommit 1c7ea70b64dfb43e305a5522fa4960728421a62f[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Mon Mar 16 15:39:06 2026 +0600
+
+    Connection with external DB test done
+
+[33mcommit 0bb144f3b7680a160494a537aa78d57aa34c02d0[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Sat Mar 14 14:52:15 2026 +0600
+
+    Database Updated
+
+[33mcommit f7dcd668c84c64fe90cb1e26fe1bd6497f991a58[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Mar 11 16:02:56 2026 +0600
+
+    ngrok implemented
+
+[33mcommit 94ff17adb1c71c149281834bc153e083c18acd43[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Sat Mar 7 14:14:46 2026 +0600
+
+    Sattle changes in dummy db and in the voice detection
+
+[33mcommit 073c8cfb10d11232b651d8270524de9175982903[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Sat Mar 7 14:13:57 2026 +0600
+
+    The model is agent is now working with full potential
+
+[33mcommit 8793f4045f58e4f24b7787fc496ab6eff3f383f0[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Fri Mar 6 16:04:00 2026 +0600
+
+    Optimized the LLm engine for more natural response
+
+[33mcommit b629a322d61a738848f7fd246c1af4d713f0f5c4[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Fri Mar 6 14:54:34 2026 +0600
+
+    More optimize agent
+
+[33mcommit dbed3362ffb99693ebe14b2b1d4b5f686779a4fb[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Wed Mar 4 15:01:44 2026 +0600
+
+    Agent with llm connected few tunning needed
+
+[33mcommit ff322357b4e508f1a50473e40e34f6c31e41ee33[m
+Author: Rhythm05Roy <rhythmroy03@gmail.com>
+Date:   Tue Mar 3 16:01:14 2026 +0600
+
+    Voice  working llm needed to be integrated

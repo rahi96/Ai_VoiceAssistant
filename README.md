@@ -1,6 +1,6 @@
 ﻿# AI Voice Service
 
-FastAPI microservice powering real-time Bahraini home-services voice calls. It integrates Twilio (primary telephony), ElevenLabs (Bahraini Arabic TTS), AssemblyAI (STT), and OpenAI/Anthropic (LLM). Vonage routes are still kept for backward compatibility. The service is stateless; configs and bookings live in the main backend API.
+FastAPI microservice powering real-time Bahraini home-services voice calls. It integrates Twilio (primary telephony), OpenAI voice synthesis, AssemblyAI (STT), and OpenAI/Anthropic (LLM). Vonage routes are still kept for backward compatibility. The service is stateless; configs and bookings live in the main backend API.
 
 ## Architecture
 ```
@@ -15,7 +15,7 @@ FastAPI + ConversationEngine
   │   ├─ MongoDB phone routing (optional persistent number -> agent mapping)
   │   ├─ BackendClient  (agent config + booking)
   │   ├─ OpenAI/Anthropic (LLM replies)
-  │   ├─ ElevenLabs (TTS data URLs)
+  │   ├─ OpenAI TTS (audio data URLs)
   │   └─ AssemblyAI stub (real-time STT hook)
   ▼
 Twilio TwiML response (<Gather> / <Dial> / <Hangup>)
@@ -100,8 +100,7 @@ curl -X POST http://localhost:8000/api/v1/telephony/webhook/inbound \
 
 ## Environment Variables (see .env.example)
 - BACKEND_BASE_URL / BACKEND_API_KEY
-- OPENAI_API_KEY (ANTHROPIC_API_KEY optional)
-- ELEVENLABS_API_KEY / ELEVENLABS_VOICE_ID
+- OPENAI_API_KEY / OPENAI_TTS_MODEL / OPENAI_TTS_VOICE (ANTHROPIC_API_KEY optional)
 - TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_PHONE_NUMBER
 - PUBLIC_BASE_URL / TWILIO_VALIDATE_SIGNATURE (recommended for production)
 - ASSEMBLYAI_API_KEY

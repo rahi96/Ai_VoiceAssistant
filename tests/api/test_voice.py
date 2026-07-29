@@ -34,8 +34,9 @@ def test_cached_tts_audio_endpoint(client):
 
 
 def test_placeholder_voice_id_falls_back_to_default():
-    elevenlabs = ElevenLabsClient(client=None, api_key="test", default_voice_id="real-default-voice")
+    elevenlabs = ElevenLabsClient(client=None, api_key="test", default_voice_id="alloy")
 
-    assert elevenlabs._resolve_voice("11labs-en-default") == "real-default-voice"
-    assert elevenlabs._resolve_voice("elevenlabs-ar-default") == "real-default-voice"
-    assert elevenlabs._resolve_voice("cNYrMw9glwJZXR8RwbuR") == "cNYrMw9glwJZXR8RwbuR"
+    assert elevenlabs._resolve_voice("11labs-en-default") == "alloy"
+    assert elevenlabs._resolve_voice("elevenlabs-ar-default") == "alloy"
+    assert elevenlabs._resolve_voice("cNYrMw9glwJZXR8RwbuR") == "alloy"
+    assert elevenlabs._resolve_voice("nova") == "nova"
