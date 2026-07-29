@@ -95,6 +95,7 @@ class TwilioClient:
                 "locality": getattr(match, "locality", None),
                 "region": getattr(match, "region", None),
                 "iso_country": getattr(match, "iso_country", country_code.upper()),
+                "sid": getattr(match, "sid", None),
                 "capabilities": getattr(match, "capabilities", {}) or {},
             }
             for match in matches

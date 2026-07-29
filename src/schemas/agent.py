@@ -114,6 +114,7 @@ class AgentPhoneNumberSearchItem(BaseModel):
     locality: str | None = None
     region: str | None = None
     iso_country: str
+    sid: str | None = None
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
