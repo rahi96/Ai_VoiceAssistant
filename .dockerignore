@@ -1,0 +1,25 @@
+.git
+.github
+.gitignore
+.dockerignore
+
+# Secrets — never bake into the image
+.env
+.env.*
+
+__pycache__/
+*.pyc
+.venv/
+.poetry-cache/
+.pytest_cache/
+*.log
+
+.idea/
+.vscode/
+.DS_Store
+
+tests/
+README.md
+run-dev.sh
+docker-compose.yml
+Dockerfile

@@ -1,0 +1,33 @@
+# Production compose file — deployed to the VPS by .github/workflows/deploy.yml.
+# The image is built and pushed by CI; the VPS only pulls it (no source code there).
+services:
+  ai:
+    image: softvence/voice-receptionist-agent-ai:latest
+    container_name: ahmed-ai
+    env_file: .env
+    environment:
+      MONGODB_URL: mongodb://mongodb:27017
+    ports:
+      - "8000:8000"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: always
+
+  mongodb:
+    image: mongo:7
+    container_name: ahmed-mongodb
+    restart: always
+    # Bound to loopback only — the ai container reaches it over the compose network.
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongodb-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mongodb-data:
