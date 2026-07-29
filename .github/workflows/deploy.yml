@@ -31,11 +31,11 @@ jobs:
           pull: true
 
   deploy:
+    if: ${{ github.ref == 'refs/heads/main' }}
     needs: build-push
     runs-on: ubuntu-latest
     steps:
       - name: Deploy to EC2 via SSH
-        if: ${{ secrets.EC2_HOST && secrets.EC2_USER && secrets.EC2_SSH_KEY }}
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.EC2_HOST }}
