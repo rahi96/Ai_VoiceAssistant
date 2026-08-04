@@ -162,7 +162,6 @@ register_exception_handlers(app)
 
 app.include_router(api_router, prefix=settings.api_v1_prefix)
 
-
 @app.get("/")
 async def root():
     """Root endpoint."""
